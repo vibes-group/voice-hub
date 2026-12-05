@@ -1,45 +1,71 @@
-# Rules for AI agents
+# voice-hub
 
-Repository is **public**. Every commit is visible.
+Self-hosted persistent voice rooms with web and desktop clients. See [README.md](README.md) for setup and downloads.
 
-## Never commit
+Add a rule here only when an agent makes a mistake on clean code and a better name, type,
+structure, lint rule, hook or test cannot prevent it. Don't repeat what the code, manifests
+or `README.md` already say.
 
-- Real names, emails, phones, messenger handles
-- Absolute home paths — use `~` or relative
-- Real hosts / IPs of prod/dev servers — use placeholders
-- `.env` contents, tokens, keys, passwords
-- Output of `whoami`, `hostname`, `id`, `env`
+## Documentation
 
-## Doc style
+- Keep `README.md` short. Introduce the project, point to requirements and ADRs, and cover what
+  the code and manifests don't show, such as external services, environment variables and deployment.
+- Keep each fact in one place and link to it elsewhere. Update docs in the same commit as the behavior.
+- Document the current state. Keep plans, history, TODOs on shipped features, model names and
+  personal tools or workflows out of project docs.
 
-- README, release notes, comments — signal only. Don't explain the obvious.
-- No planning `*.md` files in the repo. Plans live in PRs/tickets.
-- Before PR: grep for «not yet» / «TODO» on shipped features.
+## Code and dependencies
+
+- Ask before adding fields, values or behavior outside the requirements or specs.
+- Check built-ins and installed packages first. Pin versions exactly, container images by digest
+  and GitHub Actions by commit SHA.
+- Adopt releases at least 7 days old, including transitive dependencies. Use younger releases
+  only to fix an actively exploited vulnerability or with explicit owner approval.
+
+## Security and git
+
+- Treat the repository, commits, issues and PRs as visible beyond you. Keep secrets, `.env`
+  contents, credentials, personal data, private notes, dotfiles and agent config out of them.
+  Use `~` or relative paths for home paths and placeholders or env config for real hosts,
+  IP addresses and domains.
+- Use English for code, docs and commits. Follow conventional commits (`feat:`, `fix:`,
+  `docs:`, `refactor:`, `chore:`).
 
 ## Env naming
 
 | Tier | Prefix |
-|------|--------|
+| --- | --- |
 | App-level | `APP_*` |
-| Subsystem | `<DOMAIN>_*` (≥2 vars) |
-| Infra context | no prefix (`IMAGE_TAG`, `PUBLIC_IP`) |
+| Subsystem (≥2 vars) | `<DOMAIN>_*` |
+| Infra context | No prefix (`IMAGE_TAG`, `PUBLIC_IP`) |
 
-Range pairs: `<NAME>_MIN` / `<NAME>_MAX`. Required vars have no defaults, crash on startup. Secrets only via env.
+Name range pairs `<NAME>_MIN` and `<NAME>_MAX`. Required variables have no defaults and fail fast
+on startup. Pass secrets only via environment variables.
 
 ## Deploy (server)
 
-- Deploy lives in `vibes-group/deploy`: push to `main` → `build.yml` builds and pushes `ghcr.io/vibes-group/voice-hub-app:<sha>` → its reusable `deploy.yml` rolls it out.
-- Ports: HTTPS/WSS → Caddy → `voice-hub-app:8080`; UDP `3478`, `10101-10200`, `49160-49199` go straight to the app (TURN + media).
-- Secrets: `DEPLOY_HOST` / `DEPLOY_SSH_KEY` / `DEPLOY_HOST_KEY` (org — deploy reusable workflow), `VOICE_HUB_HOST` (org — public domain, becomes `APP_HOSTNAME`), `APP_ADMIN_PASSWORD_HASH` (repo — argon2id hash from `hashpass` (`backend/src/bin/hashpass.rs`), never the plaintext), `TAURI_SIGNING_PRIVATE_KEY` (repo — desktop release signing).
+- On matching pushes to `main`, `build.yml` publishes the `voice-hub-app` image tagged by commit
+  SHA and rolls it out through the reusable `deploy.yml` in `vibes-group/deploy`.
+- Caddy routes HTTPS and WSS to `voice-hub-app:8080`. UDP ports `3478`, `10101-10200` and
+  `49160-49199` reach the app directly for TURN and media.
+- The reusable workflow reads organization secrets `DEPLOY_HOST`, `DEPLOY_SSH_KEY` and
+  `DEPLOY_HOST_KEY`. The organization secret `VOICE_HUB_HOST` provides `APP_HOSTNAME`.
+- Set `APP_ADMIN_PASSWORD_HASH` as a repo secret using the Argon2id hash from
+  [hashpass](backend/src/bin/hashpass.rs). Keep plaintext out of the repo and its secrets.
 
 ## Desktop releases
 
-- Clients update via `tauri-plugin-updater` from `/desktop/latest.json` **on their own server**: the release workflow mirrors signed artifacts from GitHub Releases to the deploy server; GitHub stays manual-download only.
-- Push to `src-tauri/**` → `auto-tag-desktop.yml` bumps patch, tags, triggers `release-desktop.yml`. Minor/major: bump `version` in `tauri.conf.json` (+ `Cargo.toml`, `Cargo.lock`) and push — auto-tag tags the untagged version as is.
-- Signing key (bootstrap, once): `cargo tauri signer generate -w ~/.tauri/voice-hub.key` (empty password); pubkey → `plugins.updater.pubkey` in `tauri.conf.json` (committed), private key → secret `TAURI_SIGNING_PRIVATE_KEY`.
-
-## Git
-
-- Conventional commits (`feat:`, `fix:`, `chore(desktop):`) — `release-desktop.yml` parses the prefix.
-- Don't tag manually — auto-tag bot handles it.
-- Workflow triggers use positive `paths`, never `paths-ignore` — a forgotten path fails loudly instead of causing silent extra runs and auto-tag loops.
+- Tauri clients update through `tauri-plugin-updater` from `/desktop/latest.json` on their own
+  server. The release workflow mirrors signed artifacts there from GitHub Releases. Use GitHub
+  Releases for manual downloads.
+- On matching pushes to `main`, including changes under `src-tauri/`,
+  [auto-tag-desktop.yml](.github/workflows/auto-tag-desktop.yml) creates the tag and triggers
+  `release-desktop.yml`. The bot bumps patch when the current version already has a tag.
+  For a minor or major release, bump the version in `tauri.conf.json`, `Cargo.toml` and
+  `Cargo.lock` under `src-tauri/` together. The bot tags the untagged version as given.
+- Bootstrap signing with `cargo tauri signer generate -w <key-path>` and an empty password.
+  Commit the public key in `plugins.updater.pubkey` in `tauri.conf.json`. Store the private key
+  in the repo secret `TAURI_SIGNING_PRIVATE_KEY`.
+- Let the auto-tag bot create desktop tags. Use positive `paths` filters in workflows.
+  `paths-ignore` can cause unintended runs and auto-tag loops. `release-desktop.yml` groups
+  `feat`, `fix` and `perf` commits and filters out automatic `chore(desktop): bump` commits.
