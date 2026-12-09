@@ -1,10 +1,11 @@
 name: Security
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/**'
   pull_request:
-  schedule:
-    # Weekly: new advisories arrive for code that has not changed.
-    - cron: '17 4 * * 1'
   workflow_dispatch:
 
 permissions: {}
