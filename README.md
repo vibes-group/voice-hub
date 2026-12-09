@@ -24,12 +24,6 @@
 
 Сборка универсальная: адрес сервера вводится при первом запуске.
 
-В релизах также публикуется portable ZIP **GPUI Beta** для Windows x86_64:
-нативные голосовые комнаты с TURN, эхоподавлением и теми же RNNoise/FastEnhancer,
-чат и вложения, демонстрации экрана, настройки участников, администрирование,
-трей, глобальные клавиши и подписанные обновления с вашего сервера.
-Профиль GPUI хранится отдельно; сессия защищена Windows Credential Manager.
-
 ## Разработка
 
 ```bash
@@ -51,17 +45,6 @@ Desktop-клиент (`src-tauri/`) локально:
 cd src-tauri
 cargo install tauri-cli --version '^2'
 cargo tauri dev
-```
-
-GPUI beta (`src-gpui/`), Windows с Visual Studio Build Tools и Windows SDK:
-
-```bash
-python scripts/check-cargo-age.py src-gpui/Cargo.lock
-python scripts/prepare-webrtc.py --platform windows-x86_64 --github-env src-gpui/.native/build.env
-python scripts/prepare-decoder.py --github-env src-gpui/.native/build.env
-# Set LK_CUSTOM_WEBRTC and APP_DECODER_ARCHIVE from src-gpui/.native/build.env in your shell.
-cd src-gpui
-cargo run --locked
 ```
 
 ## Лицензия
