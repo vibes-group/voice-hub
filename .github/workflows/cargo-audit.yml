@@ -1,8 +1,6 @@
 name: Cargo Audit
 
 on:
-  push:
-    branches: [main]
   pull_request:
   schedule:
     # Weekly: new advisories arrive for code that has not changed.
