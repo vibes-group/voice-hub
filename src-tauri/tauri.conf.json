@@ -28,6 +28,7 @@
     "withGlobalTauri": false,
     "windows": [],
     "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self'; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
       "capabilities": [
         "default"
       ]
