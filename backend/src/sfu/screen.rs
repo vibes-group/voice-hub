@@ -201,8 +201,9 @@ impl ScreenSub {
 impl PcHandler for ScreenSub {
     fn on_event(&self, _pc: &Arc<Pc>, ev: Event) {
         match ev {
-            // Relay viewer PLIs to the publisher.
-            Event::KeyframeRequest(_) => {
+            // Relay viewer PLIs to the publisher. A viewer that has just connected
+            // missed the keyframe sent meanwhile and gets nothing until the next.
+            Event::KeyframeRequest(_) | Event::Connected => {
                 if let Some(s) = self.session.upgrade() {
                     s.request_keyframe();
                 }
