@@ -304,13 +304,16 @@ async fn screen_share_lifecycle_and_layers() {
     let mut seq = 1u64;
     let mut frame = 0u32;
     for _ in 0..90 {
-        if publisher.send_screen_frame(frame, 3000, &mut seq) {
+        if publisher.send_screen_frame(30, frame, 3000, &mut seq) {
             frame += 1;
         }
         tokio::time::sleep(Duration::from_millis(33)).await;
     }
     let av = raw.expect("screen-share-available").await;
-    assert_eq!((av["videoCodec"].as_str(), av["mode"].as_str(), av["hasSystemAudio"].as_bool()), (Some("vp9"), Some("sharp"), Some(false)));
+    assert_eq!(
+        (av["videoCodec"].as_str(), av["mode"].as_str(), av["hasSystemAudio"].as_bool()),
+        (Some("vp9"), Some("motion"), Some(false))
+    );
     until("both viewers get frames", || {
         full_viewer.stats.video_frames.load(std::sync::atomic::Ordering::Relaxed) > 20
             && base_viewer.stats.video_frames.load(std::sync::atomic::Ordering::Relaxed) > 5
@@ -343,7 +346,7 @@ async fn screen_share_resume_after_ws_drop() {
     until("token issued", || publisher.screen_token.lock().unwrap().is_some()).await;
     let mut seq = 1;
     for f in 0..10 {
-        publisher.send_screen_frame(f, 2000, &mut seq);
+        publisher.send_screen_frame(30, f, 2000, &mut seq);
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     let old_id = watcher.expect("screen-share-available").await["publisherId"].as_str().unwrap().to_string();
@@ -382,7 +385,7 @@ async fn screen_share_resume_after_ws_drop() {
     fresh.expect("screen-share-encode-resume").await;
     publisher.set_screen_paused(false);
     for f in 10..200 {
-        publisher.send_screen_frame(f, 2000, &mut seq);
+        publisher.send_screen_frame(30, f, 2000, &mut seq);
         tokio::time::sleep(Duration::from_millis(20)).await;
         if viewer.stats.video_frames.load(std::sync::atomic::Ordering::Relaxed) > 10 {
             break;

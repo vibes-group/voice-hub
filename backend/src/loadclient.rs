@@ -43,6 +43,13 @@ fn probe(buf: &mut [u8], publisher: u32, seq: u32) {
     buf[12..20].copy_from_slice(&now_ns().to_be_bytes());
 }
 
+/// A `len`-byte packet carrying a probe.
+pub fn probe_packet(publisher: u32, seq: u32, len: usize) -> Vec<u8> {
+    let mut b = vec![0u8; len.max(PROBE_LEN)];
+    probe(&mut b, publisher, seq);
+    b
+}
+
 fn parse_probe(b: &[u8]) -> Option<(u32, u32, u64)> {
     if b.len() < PROBE_LEN || &b[..4] != PROBE_MAGIC {
         return None;
@@ -66,11 +73,30 @@ pub struct Target {
 
 async fn http(host: &str, port: u16, req: http::Request<Full<Bytes>>) -> std::io::Result<http::Response<hyper::body::Incoming>> {
     let tcp = TcpStream::connect((host, port)).await?;
+    tcp.set_nodelay(true)?;
     let (mut send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp)).await.map_err(std::io::Error::other)?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
     send.send_request(req).await.map_err(std::io::Error::other)
+}
+
+impl Target {
+    /// Authenticated GET on a fresh connection; `encoding` is the raw
+    /// Accept-Encoding, the body comes back undecoded.
+    pub async fn get(&self, path: &str, encoding: &str) -> std::io::Result<Bytes> {
+        let req = http::Request::get(path)
+            .header("accept-encoding", encoding)
+            .header("host", format!("{}:{}", self.host, self.port))
+            .header("cookie", &self.cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = http(&self.host, self.port, req).await?;
+        if resp.status() != http::StatusCode::OK {
+            return Err(std::io::Error::other(format!("{path}: status {}", resp.status())));
+        }
+        Ok(resp.into_body().collect().await.map_err(std::io::Error::other)?.to_bytes())
+    }
 }
 
 pub async fn login(host: &str, port: u16, password: &str) -> std::io::Result<String> {
@@ -123,6 +149,8 @@ pub struct Samples {
     pub chat_us: Vec<u32>,
     /// hello sent → welcome received, µs.
     pub welcome_us: Vec<u32>,
+    /// WS connect → audio PC up (ICE and DTLS done), µs.
+    pub connected_us: Vec<u32>,
     /// WS connect → first media packet from anyone, µs.
     pub first_media_us: Vec<u32>,
 }
@@ -153,8 +181,11 @@ impl StreamAcc {
 #[derive(Default)]
 pub struct Stats {
     pub samples: Mutex<Samples>,
-    /// (publisher index) → probe-sequence accounting, audio.
+    /// (publisher index) → probe-sequence accounting, audio. Muted silence the
+    /// SFU drops on purpose shows up here as a gap.
     pub audio: Mutex<HashMap<u32, StreamAcc>>,
+    /// (SSRC) → RTP-sequence accounting, audio: gaps are real loss.
+    pub audio_rtp: Mutex<HashMap<u32, StreamAcc>>,
     /// (publisher index) → RTP-sequence accounting, video (per-sub renumbered).
     pub video: Mutex<HashMap<u32, StreamAcc>>,
     pub video_frames: AtomicU64,
@@ -168,6 +199,13 @@ pub struct Stats {
 }
 
 impl Stats {
+    /// Accounts for a probe that came back over a raw relay.
+    pub fn on_echo(&self, stream: u32, packet: &[u8]) {
+        let Some((_, seq, sent)) = parse_probe(packet) else { return };
+        self.audio_rtp.lock().unwrap().entry(stream).or_default().add(seq as u64);
+        self.samples.lock().unwrap().audio_us.push(Stats::latency(sent));
+    }
+
     fn latency(sent_ns: u64) -> u32 {
         (now_ns().saturating_sub(sent_ns) / 1000).min(u32::MAX as u64) as u32
     }
@@ -301,8 +339,13 @@ impl PcHandler for ClientPc {
                         *peer.stats.slot_owners.lock().unwrap().entry((owner, publisher)).or_default() += 1;
                     }
                     peer.stats.audio.lock().unwrap().entry(publisher).or_default().add(seq as u64);
+                    peer.stats.audio_rtp.lock().unwrap().entry(*pkt.header.ssrc).or_default().add(*pkt.seq_no);
                     peer.stats.samples.lock().unwrap().audio_us.push(lat);
                 }
+            }
+            Event::Connected if self.role == Role::Audio => {
+                let us = peer.connected_at.elapsed().as_micros() as u32;
+                peer.stats.samples.lock().unwrap().connected_us.push(us);
             }
             Event::KeyframeRequest(_) => self.keyframe.store(true, Ordering::Release),
             _ => {}
@@ -344,6 +387,7 @@ pub struct ClientPeer {
     screen_paused: AtomicBool,
     watch_screens: bool,
     temporal_layer: u8,
+    muted: AtomicBool,
     connected_at: Instant,
     hello_at: Mutex<Option<Instant>>,
     got_media: AtomicBool,
@@ -366,6 +410,8 @@ impl ClientPeer {
     pub async fn connect(target: Arc<Target>, idx: u32, opts: PeerOpts, stats: Arc<Stats>) -> std::io::Result<Arc<ClientPeer>> {
         let connected_at = Instant::now();
         let tcp = TcpStream::connect((target.host.as_str(), target.port)).await?;
+        // Browsers and Caddy send without Nagle.
+        tcp.set_nodelay(true)?;
         let mut req =
             format!("ws://{}:{}/ws/{}", target.host, target.port, opts.room).into_client_request().map_err(std::io::Error::other)?;
         req.headers_mut().insert("cookie", target.cookie.parse().map_err(std::io::Error::other)?);
@@ -386,6 +432,7 @@ impl ClientPeer {
             screen_paused: AtomicBool::new(false),
             watch_screens: opts.watch_screens,
             temporal_layer: opts.temporal_layer,
+            muted: AtomicBool::new(false),
             connected_at,
             hello_at: Mutex::new(None),
             got_media: AtomicBool::new(false),
@@ -583,7 +630,12 @@ impl ClientPeer {
         self.send(env("chat-send", serde_json::json!({ "text": text, "clientMsgId": format!("lt:{}", now_ns()) })));
     }
 
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
     pub fn set_state(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
         self.send(env("set-state", serde_json::json!({ "selfMuted": muted, "deafened": false })));
     }
 
@@ -592,8 +644,7 @@ impl ClientPeer {
         let Some(a) = self.audio.get() else { return };
         let Some(mid) = *a.send_mid.lock().unwrap() else { return };
         let seq = self.audio_seq.fetch_add(1, Ordering::Relaxed);
-        let mut payload = vec![0u8; if speaking { 100 } else { PROBE_LEN }];
-        probe(&mut payload, self.idx, seq);
+        let payload = probe_packet(self.idx, seq, if speaking { 100 } else { PROBE_LEN });
         a.write(mid, rtc::PT_OPUS, 1000 + seq as u64, ts, false, payload);
     }
 
@@ -613,14 +664,14 @@ impl ClientPeer {
         *self.screen_pub.lock().unwrap() = Some(p);
         self.send(env(
             "screen-share-start",
-            serde_json::json!({ "sdp": offer.to_sdp_string(), "hasSystemAudio": with_audio, "mode": "sharp" }),
+            serde_json::json!({ "sdp": offer.to_sdp_string(), "hasSystemAudio": with_audio, "mode": "motion" }),
         ));
         Ok(())
     }
 
     /// Sends one synthetic L1T3 VP9 frame of roughly `bytes` (keyframe when
     /// requested). Returns false while dynacast has the encoder paused.
-    pub fn send_screen_frame(&self, frame_no: u32, bytes: usize, seq: &mut u64) -> bool {
+    pub fn send_screen_frame(&self, fps: u32, frame_no: u32, bytes: usize, seq: &mut u64) -> bool {
         let Some(p) = self.screen_pub.lock().unwrap().clone() else { return false };
         if self.screen_paused.load(Ordering::Acquire) {
             return false;
@@ -631,7 +682,7 @@ impl ClientPeer {
         let size = if keyframe { bytes * 4 } else { bytes };
         let packets = size.div_ceil(VIDEO_MTU_PAYLOAD).max(1);
         let pid = (frame_no & 0x7fff) as u16;
-        let ts = frame_no.wrapping_mul(3000);
+        let ts = frame_no.wrapping_mul(90_000 / fps);
         for i in 0..packets {
             let mut head = 0x80 | 0x20; // I, L
             if !keyframe {
@@ -659,8 +710,7 @@ impl ClientPeer {
     pub fn send_screen_audio(&self, seq: u64, ts: u32) {
         let Some(p) = self.screen_pub.lock().unwrap().clone() else { return };
         let Some(mid) = *p.audio_mid.lock().unwrap() else { return };
-        let mut payload = vec![0u8; 100];
-        probe(&mut payload, self.idx + 100_000, seq as u32);
+        let payload = probe_packet(self.idx + 100_000, seq as u32, 100);
         p.write(mid, rtc::PT_OPUS, seq, ts, false, payload);
     }
 
