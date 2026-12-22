@@ -25,8 +25,9 @@ LINK="-sSTANDALONE_WASM --no-entry -sFILESYSTEM=0 -sMALLOC=emmalloc -sALLOW_MEMO
   -sSTACK_SIZE=256KB -sEXPORTED_FUNCTIONS=_dn_create,_dn_frame_size,_dn_process,_dn_destroy,_malloc,_free"
 
 # RNNoise: -mavx selects vec_avx.h, whose intrinsics emscripten lowers to wasm
-# SIMD; ~4x faster than the generic C path that -msimd128 alone leaves scalar.
-RNNOISE_SRC="denoise.c rnn.c pitch.c kiss_fft.c celt_lpc.c nnet.c nnet_default.c \
+# SIMD; -msimd128 alone leaves the generic C path scalar. rnnoise/nnet_wasm.c
+# stands in for nnet_default.c with faster int8 kernels.
+RNNOISE_SRC="denoise.c rnn.c pitch.c kiss_fft.c celt_lpc.c nnet.c \
   parse_lpcnet_weights.c rnnoise_data.c rnnoise_tables.c"
 
 # FastEnhancer: reassociation lets the reductions vectorize; outputs stay
@@ -36,7 +37,7 @@ FE_FLAGS="-fno-math-errno -fassociative-math -fno-signed-zeros -fno-trapping-mat
 docker run --rm -u "$(id -u):$(id -g)" -e EM_CACHE=/src/wasm/$CACHE/em -v "$PWD/..:/src" -w /src/wasm "$IMAGE" bash -euc "
   cd $CACHE/rnnoise/src
   emcc -O3 -msimd128 -mavx -DDISABLE_DEBUG_FLOAT -I../include -I. $RNNOISE_SRC \
-    /src/wasm/rnnoise/glue.c $LINK -o /src/wasm/$OUT/rnnoise.wasm
+    /src/wasm/rnnoise/nnet_wasm.c /src/wasm/rnnoise/glue.c $LINK -o /src/wasm/$OUT/rnnoise.wasm
   cd /src/wasm
   emcc -O3 -msimd128 -Wall -Wextra $FE_FLAGS fastenhancer/fastenhancer.c $LINK \
     -o $OUT/fastenhancer.wasm

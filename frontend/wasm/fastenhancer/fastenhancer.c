@@ -31,26 +31,28 @@ struct Denoiser {
   float *weights;
   const float *pre_w, *pre_b;
   const float *enc_w[MAX_ENC], *enc_b[MAX_ENC];
-  float *rf_pre_lin_t; // [nf][rf], transposed so the freq projection is an axpy
+  float *rf_pre_lin_t; // [nf][rf]
   const float *rf_pre_w, *rf_pre_b;
   Block blk[MAX_BLOCKS];
   float *rf_post_lin_t; // [rf][nf]
   const float *rf_post_w, *rf_post_b;
   const float *dec_w1[MAX_ENC], *dec_b1[MAX_ENC], *dec_w2[MAX_ENC], *dec_b2[MAX_ENC];
-  const float *post_w, *post_b, *up_w, *up_b;
+  const float *post_w, *post_b;
+  float *up_w, *up_b; // ConvTranspose1d as a 2-tap conv, one output per stride phase
+  float *zero;        // [3*rc] or [ch], for layers without bias
 
   float *window, *window_istft, *tw_re, *tw_im;
   int *bitrev;
 
-  float *in_cache, *out_cache, *hidden; // hidden: [n_blocks][rf][rc]
+  float *in_cache, *out_cache, *hidden; // hidden: [n_blocks][rc][rf]
 
   // Scratch.
   float *fft_re, *fft_im, *spec, *mask;
-  float *pre_in;               // [2*STRIDE][nf+1]
+  float *pre_in;               // [2*STRIDE][nf+1], PreNet input and PostNet output
   float *enc[MAX_ENC + 1];     // [ch][nf] each
   float *x, *cat, *pad;        // [ch][nf], [2ch][nf], [ch][nf+2]
   float *freq_proj;            // [max(ch,rc)][max(rf,nf)]
-  float *tok, *qkv, *attn, *gates, *tmp; // token-major RNNFormer buffers
+  float *qkv, *attn, *gates, *tmp, *scores; // [3rc][rf], [rc][rf], [6rc][rf], [rc][rf], [rf]
 };
 
 // exp(x) = 2^n * e^r, |r| <= ln2/2, e^r by a degree-6 Taylor series: relative
@@ -58,14 +60,17 @@ struct Denoiser {
 static inline float fast_expf(float x) {
   x = x < -87.0f ? -87.0f : (x > 88.0f ? 88.0f : x);
   const float t = x * 1.44269504f;
-  const float n = __builtin_rintf(t), f = (t - n) * 0.69314718f;
+  const float n = __builtin_rintf(t); // |n| < 128: the low mantissa bits of n + 1.5 * 2^23
+  const float f = (t - n) * 0.69314718f;
   const float p =
       1.0f + f * (1.0f + f * (0.5f + f * (1.0f / 6 + f * (1.0f / 24 + f * (1.0f / 120 + f * (1.0f / 720))))));
-  union { int32_t i; float f; } s = {.i = ((int32_t)n + 127) << 23};
+  union { float f; uint32_t i; } s = {.f = n + 12582912.0f};
+  s.i = (s.i + 127) << 23;
   return p * s.f;
 }
 
 static inline float sigmoidf(float x) { return 1.0f / (1.0f + fast_expf(-x)); }
+static inline float fast_tanhf(float x) { return 1.0f - 2.0f / (1.0f + fast_expf(2.0f * x)); }
 static inline float siluf(float x) { return x / (1.0f + fast_expf(-x)); }
 
 static void silu(float *x, int n) {
@@ -103,40 +108,36 @@ static void fft(const Denoiser *st, float *re, float *im, int inverse) {
 
 // 1-D convolution: out[o][t] = b[o] + sum_{i,k} w[o][i][k] * in[i][t + k], with
 // `in` rows `istride` apart and already padded; cout % 4 == 0 (checked at
-// create). Tiles of 4 outputs x TILE positions stay in registers across the
+// create). Tiles of 4 outputs x `tile` positions stay in registers across the
 // whole reduction; clang vectorizes the fixed-width inner loops.
-#define TILE 8
+static inline __attribute__((always_inline)) void
+conv_tile(float *out, const float *in, const float *w, const float *b,
+          int cin, int k_taps, int len, int istride, const int tile) {
+  float acc[4][8];
+  for (int j = 0; j < 4; j++)
+    for (int t = 0; t < tile; t++) acc[j][t] = b[j];
+  const int row = cin * k_taps;
+  for (int i = 0; i < cin; i++)
+    for (int k = 0; k < k_taps; k++) {
+      const float *x = in + i * istride + k, *wk = w + i * k_taps + k;
+      const float w0 = wk[0], w1 = wk[row], w2 = wk[2 * row], w3 = wk[3 * row];
+      for (int t = 0; t < tile; t++) {
+        acc[0][t] += w0 * x[t];
+        acc[1][t] += w1 * x[t];
+        acc[2][t] += w2 * x[t];
+        acc[3][t] += w3 * x[t];
+      }
+    }
+  for (int j = 0; j < 4; j++) memcpy(out + j * len, acc[j], tile * sizeof(float));
+}
+
 static void conv(float *out, const float *in, const float *w, const float *b,
                  int cout, int cin, int k_taps, int len, int istride) {
-  for (int o = 0; o < cout; o += 4) {
-    int t0 = 0;
-    for (; t0 + TILE <= len; t0 += TILE) {
-      float acc[4][TILE];
-      for (int j = 0; j < 4; j++)
-        for (int t = 0; t < TILE; t++) acc[j][t] = b[o + j];
-      for (int i = 0; i < cin; i++)
-        for (int k = 0; k < k_taps; k++) {
-          const float *x = in + i * istride + t0 + k;
-          const float w0 = w[((o + 0) * cin + i) * k_taps + k];
-          const float w1 = w[((o + 1) * cin + i) * k_taps + k];
-          const float w2 = w[((o + 2) * cin + i) * k_taps + k];
-          const float w3 = w[((o + 3) * cin + i) * k_taps + k];
-          for (int t = 0; t < TILE; t++) {
-            acc[0][t] += w0 * x[t];
-            acc[1][t] += w1 * x[t];
-            acc[2][t] += w2 * x[t];
-            acc[3][t] += w3 * x[t];
-          }
-        }
-      for (int j = 0; j < 4; j++) memcpy(out + (o + j) * len + t0, acc[j], sizeof acc[j]);
-    }
-    for (; t0 < len; t0++)
-      for (int j = o; j < o + 4; j++) {
-        float acc = b[j];
-        for (int i = 0; i < cin; i++)
-          for (int k = 0; k < k_taps; k++) acc += w[(j * cin + i) * k_taps + k] * in[i * istride + t0 + k];
-        out[j * len + t0] = acc;
-      }
+  for (int o = 0; o < cout; o += 4, out += 4 * len, w += 4 * cin * k_taps, b += 4) {
+    int t = 0;
+    for (; t + 8 <= len; t += 8) conv_tile(out + t, in + t, w, b, cin, k_taps, len, istride, 8);
+    for (; t + 4 <= len; t += 4) conv_tile(out + t, in + t, w, b, cin, k_taps, len, istride, 4);
+    for (; t < len; t++) conv_tile(out + t, in + t, w, b, cin, k_taps, len, istride, 1);
   }
 }
 
@@ -145,95 +146,77 @@ static void conv1x1(float *out, const float *in, const float *w, const float *b,
   conv(out, in, w, b, cout, cin, 1, len, len);
 }
 
-// Kernel 3, padding 1, channel count preserved; `pad` is [c][len+2] scratch.
-static void conv3(float *out, const float *in, const float *w, const float *b,
-                  int c, int len, float *pad) {
+// Zero-pads each row by one on both sides: [c][len] -> [c][len+2].
+static void pad1(float *pad, const float *in, int c, int len) {
   const int pl = len + 2;
   for (int i = 0; i < c; i++) {
     pad[i * pl] = 0.0f;
     memcpy(pad + i * pl + 1, in + i * len, len * sizeof(float));
     pad[i * pl + len + 1] = 0.0f;
   }
-  conv(out, pad, w, b, c, c, K_ENC, len, pl);
 }
 
-// out[c][g] = sum_f lin_t[f][g] * in[c][f]  (nn.Linear over the freq axis)
-static void freq_linear(float *out, const float *in, const float *lin_t,
+// Kernel 3, padding 1, channel count preserved; `pad` is [c][len+2] scratch.
+static void conv3(float *out, const float *in, const float *w, const float *b,
+                  int c, int len, float *pad) {
+  pad1(pad, in, c, len);
+  conv(out, pad, w, b, c, c, K_ENC, len, len + 2);
+}
+
+// out[c][g] = sum_f lin_t[f][g] * in[c][f]  (nn.Linear over the freq axis): the
+// same product as a 1x1 conv of lin_t's rows weighted by `in`.
+static void freq_linear(Denoiser *st, float *out, const float *in, const float *lin_t,
                         int c, int fin, int fout) {
-  memset(out, 0, (size_t)c * fout * sizeof(float));
-  for (int ci = 0; ci < c; ci++) {
-    float *y = out + ci * fout;
-    const float *x = in + ci * fin;
-    for (int f = 0; f < fin; f++) {
-      const float xv = x[f];
-      const float *l = lin_t + f * fout;
-      for (int g = 0; g < fout; g++) y[g] += xv * l[g];
-    }
-  }
+  conv1x1(out, lin_t, in, st->zero, c, fin, fout);
 }
 
-// y[r] = b[r] + sum_c w[r][c] * x[c]   (b may be NULL)
-static void matvec(float *y, const float *w, const float *x, const float *b, int rows, int cols) {
-  for (int r = 0; r < rows; r++) {
-    const float *wr = w + r * cols;
-    float acc = b ? b[r] : 0.0f;
-    for (int c = 0; c < cols; c++) acc += wr[c] * x[c];
-    y[r] = acc;
-  }
-}
-
+// Updates st->x, [rc][rf]: channels by frequency tokens. Every nn.Linear over
+// channels is a 1x1 conv in this layout.
 static void rnnformer_block(Denoiser *st, const Block *bk, float *h) {
-  const int rc = st->rc, rf = st->rf, nh = st->n_heads, d = rc / nh;
-  float *gi = st->gates, *gh = st->gates + 3 * rc, *tmp = st->tmp;
+  const int rc = st->rc, rf = st->rf, nh = st->n_heads, d = rc / nh, n = rc * rf;
+  float *x = st->x, *tmp = st->tmp, *gi = st->gates, *gh = st->gates + 3 * n;
 
   // GRU along time, one independent sequence per frequency token.
-  for (int f = 0; f < rf; f++) {
-    float *x = st->tok + f * rc, *hf = h + f * rc;
-    matvec(gi, bk->w_ih, x, bk->b_ih, 3 * rc, rc);
-    matvec(gh, bk->w_hh, hf, bk->b_hh, 3 * rc, rc);
-    for (int i = 0; i < rc; i++) {
-      float r = sigmoidf(gi[i] + gh[i]);
-      float z = sigmoidf(gi[rc + i] + gh[rc + i]);
-      float n = tanhf(gi[2 * rc + i] + r * gh[2 * rc + i]);
-      hf[i] = (1.0f - z) * n + z * hf[i];
-    }
-    matvec(tmp, bk->fc_w, hf, bk->fc_b, rc, rc);
-    for (int i = 0; i < rc; i++) x[i] += tmp[i];
-    if (bk->pe)
-      for (int i = 0; i < rc; i++) x[i] += bk->pe[f * rc + i];
+  conv1x1(gi, x, bk->w_ih, bk->b_ih, 3 * rc, rc, rf);
+  conv1x1(gh, h, bk->w_hh, bk->b_hh, 3 * rc, rc, rf);
+  for (int i = 0; i < n; i++) {
+    float r = sigmoidf(gi[i] + gh[i]);
+    float z = sigmoidf(gi[n + i] + gh[n + i]);
+    float c = fast_tanhf(gi[2 * n + i] + r * gh[2 * n + i]);
+    h[i] = (1.0f - z) * c + z * h[i];
   }
+  conv1x1(tmp, h, bk->fc_w, bk->fc_b, rc, rc, rf);
+  for (int i = 0; i < n; i++) x[i] += tmp[i];
+  if (bk->pe)
+    for (int c = 0; c < rc; c++)
+      for (int f = 0; f < rf; f++) x[c * rf + f] += bk->pe[f * rc + c];
 
   // Multi-head self-attention across frequency tokens.
-  for (int f = 0; f < rf; f++) matvec(st->qkv + f * 3 * rc, bk->qkv, st->tok + f * rc, NULL, 3 * rc, rc);
+  conv1x1(st->qkv, x, bk->qkv, st->zero, 3 * rc, rc, rf);
   const float scale = 1.0f / sqrtf((float)d);
-  float *scores = st->gates; // rf <= 6 * rc is checked at create
+  float *p = st->scores;
   for (int hd = 0; hd < nh; hd++) {
-    const int off = hd * 3 * d;
+    const float *q = st->qkv + hd * 3 * d * rf, *k = q + d * rf, *v = k + d * rf;
+    float *o = st->attn + hd * d * rf;
     for (int f = 0; f < rf; f++) {
-      const float *q = st->qkv + f * 3 * rc + off;
-      float mx = -INFINITY;
-      for (int g = 0; g < rf; g++) {
-        const float *k = st->qkv + g * 3 * rc + off + d;
-        float s = 0.0f;
-        for (int i = 0; i < d; i++) s += q[i] * k[i];
-        scores[g] = s * scale;
-        if (scores[g] > mx) mx = scores[g];
+      memset(p, 0, rf * sizeof(float));
+      for (int i = 0; i < d; i++) {
+        const float qs = q[i * rf + f] * scale;
+        for (int g = 0; g < rf; g++) p[g] += qs * k[i * rf + g];
       }
+      float mx = p[0];
+      for (int g = 1; g < rf; g++) mx = p[g] > mx ? p[g] : mx;
       float sum = 0.0f;
-      for (int g = 0; g < rf; g++) sum += (scores[g] = expf(scores[g] - mx));
-      float *o = st->attn + f * rc + hd * d;
-      for (int i = 0; i < d; i++) o[i] = 0.0f;
-      for (int g = 0; g < rf; g++) {
-        const float p = scores[g] / sum, *v = st->qkv + g * 3 * rc + off + 2 * d;
-        for (int i = 0; i < d; i++) o[i] += p * v[i];
+      for (int g = 0; g < rf; g++) sum += (p[g] = fast_expf(p[g] - mx));
+      for (int i = 0; i < d; i++) {
+        float acc = 0.0f;
+        for (int g = 0; g < rf; g++) acc += p[g] * v[i * rf + g];
+        o[i * rf + f] = acc / sum;
       }
     }
   }
-  for (int f = 0; f < rf; f++) {
-    matvec(tmp, bk->afc_w, st->attn + f * rc, bk->afc_b, rc, rc);
-    float *x = st->tok + f * rc;
-    for (int i = 0; i < rc; i++) x[i] += tmp[i];
-  }
+  conv1x1(tmp, st->attn, bk->afc_w, bk->afc_b, rc, rc, rf);
+  for (int i = 0; i < n; i++) x[i] += tmp[i];
 }
 
 // spec: [2][nbin] compressed spectrum (real, imag). Writes the complex mask.
@@ -257,19 +240,11 @@ static void network(Denoiser *st) {
     silu(st->enc[l + 1], ch * nf);
   }
 
-  // RNNFormer PreNet, then to token-major [rf][rc].
-  freq_linear(st->freq_proj, st->enc[st->n_enc], st->rf_pre_lin_t, ch, nf, rf);
+  freq_linear(st, st->freq_proj, st->enc[st->n_enc], st->rf_pre_lin_t, ch, nf, rf);
   conv1x1(st->x, st->freq_proj, st->rf_pre_w, st->rf_pre_b, rc, ch, rf);
-  for (int c = 0; c < rc; c++)
-    for (int f = 0; f < rf; f++) st->tok[f * rc + c] = st->x[c * rf + f];
-
   for (int b = 0; b < st->n_blocks; b++)
     rnnformer_block(st, &st->blk[b], st->hidden + b * rf * rc);
-
-  // RNNFormer PostNet.
-  for (int c = 0; c < rc; c++)
-    for (int f = 0; f < rf; f++) st->x[c * rf + f] = st->tok[f * rc + c];
-  freq_linear(st->freq_proj, st->x, st->rf_post_lin_t, rc, rf, nf);
+  freq_linear(st, st->freq_proj, st->x, st->rf_post_lin_t, rc, rf, nf);
   conv1x1(st->x, st->freq_proj, st->rf_post_w, st->rf_post_b, ch, rc, nf);
 
   // Decoder: concat with the matching encoder output (deepest first).
@@ -287,19 +262,14 @@ static void network(Denoiser *st) {
   memcpy(st->cat + ch * nf, st->enc[0], (size_t)ch * nf * sizeof(float));
   conv1x1(st->x, st->cat, st->post_w, st->post_b, ch, 2 * ch, nf);
   silu(st->x, ch * nf);
-  for (int o = 0; o < 2; o++)
-    for (int p = 0; p < nbin; p++) st->mask[o * nbin + p] = st->up_b[o];
-  for (int i = 0; i < ch; i++)
-    for (int o = 0; o < 2; o++) {
-      const float *w = st->up_w + (i * 2 + o) * K_PRE;
-      float *m = st->mask + o * nbin;
-      const float *x = st->x + i * nf;
-      for (int t = 0; t < nf; t++)
-        for (int k = 0; k < K_PRE; k++) {
-          int p = t * STRIDE + k - pad;
-          if (p >= 0 && p < nbin) m[p] += w[k] * x[t];
-        }
-    }
+  pad1(st->pad, st->x, ch, nf);
+  conv(st->pre_in, st->pad, st->up_w, st->up_b, 2 * STRIDE, ch, kp, lp, nf + 2);
+  for (int j = 0; j < STRIDE; j++)
+    for (int o = 0; o < 2; o++)
+      for (int u = 0; u < lp; u++) {
+        int p = u * STRIDE + j - pad;
+        if (p >= 0 && p < nbin) st->mask[o * nbin + p] = st->pre_in[(j * 2 + o) * lp + u];
+      }
 }
 
 int dn_frame_size(const Denoiser *st) { return st->hop; }
@@ -374,7 +344,7 @@ Denoiser *dn_create(const void *blob, int len) {
   const int n = st->n_fft, ch = st->ch, nf = st->nf, rc = st->rc, rf = st->rf;
   if (n < 8 * STRIDE || (n & (n - 1)) || st->hop * 2 != n || st->n_enc < 0 || st->n_enc > MAX_ENC ||
       st->n_blocks < 1 || st->n_blocks > MAX_BLOCKS || st->n_heads < 1 || ch < 4 || rc < 4 || rf < 1 ||
-      rc % st->n_heads || ch % 4 || rc % 4 || rf > 6 * rc) {
+      rc % st->n_heads || ch % 4 || rc % 4) {
     free(st);
     return NULL;
   }
@@ -419,8 +389,7 @@ Denoiser *dn_create(const void *blob, int len) {
   }
   st->post_w = TAKE(ch * 2 * ch);
   st->post_b = TAKE(ch);
-  st->up_w = TAKE(ch * 2 * K_PRE);
-  st->up_b = TAKE(2);
+  const float *up_w = TAKE(ch * 2 * K_PRE), *up_b = TAKE(2);
 #undef TAKE
   if (p - st->weights != nfloats) {
     dn_destroy(st);
@@ -433,6 +402,20 @@ Denoiser *dn_create(const void *blob, int len) {
     for (int f = 0; f < nf; f++) {
       st->rf_pre_lin_t[f * rf + g] = rf_pre_lin[g * nf + f];
       st->rf_post_lin_t[g * nf + f] = rf_post_lin[f * rf + g];
+    }
+
+  // Output bin u * STRIDE + j gets tap j of input u and tap j + STRIDE of input u - 1.
+  st->up_w = zalloc((size_t)2 * K_PRE * ch);
+  st->up_b = zalloc(2 * STRIDE);
+  for (int j = 0; j < STRIDE; j++)
+    for (int o = 0; o < 2; o++) {
+      st->up_b[j * 2 + o] = up_b[o];
+      for (int i = 0; i < ch; i++) {
+        const float *w = up_w + (i * 2 + o) * K_PRE;
+        float *t = st->up_w + ((j * 2 + o) * ch + i) * 2;
+        t[0] = w[j + STRIDE];
+        t[1] = w[j];
+      }
     }
 
   // Periodic Hann (torch.hann_window); the synthesis window divides by the
@@ -473,11 +456,12 @@ Denoiser *dn_create(const void *blob, int len) {
   st->cat = zalloc((size_t)2 * ch * nf);
   st->pad = zalloc((size_t)ch * (nf + 2));
   st->freq_proj = zalloc((size_t)wide * flen);
-  st->tok = zalloc((size_t)rf * rc);
   st->qkv = zalloc((size_t)rf * 3 * rc);
   st->attn = zalloc((size_t)rf * rc);
-  st->gates = zalloc((size_t)6 * rc);
-  st->tmp = zalloc(rc);
+  st->gates = zalloc((size_t)rf * 6 * rc);
+  st->tmp = zalloc((size_t)rf * rc);
+  st->scores = zalloc(rf);
+  st->zero = zalloc(ch > 3 * rc ? ch : 3 * rc);
   return st;
 }
 
@@ -486,8 +470,8 @@ void dn_destroy(Denoiser *st) {
   float *bufs[] = {
       st->weights, st->rf_pre_lin_t, st->rf_post_lin_t, st->window, st->window_istft,
       st->tw_re, st->tw_im, st->in_cache, st->out_cache, st->hidden, st->fft_re, st->fft_im,
-      st->spec, st->mask, st->pre_in, st->x, st->cat, st->pad, st->freq_proj, st->tok, st->qkv,
-      st->attn, st->gates, st->tmp,
+      st->spec, st->mask, st->pre_in, st->x, st->cat, st->pad, st->freq_proj, st->qkv,
+      st->attn, st->gates, st->tmp, st->scores, st->zero, st->up_w, st->up_b,
   };
   for (size_t i = 0; i < sizeof bufs / sizeof *bufs; i++) free(bufs[i]);
   for (int l = 0; l <= MAX_ENC; l++) free(st->enc[l]);
