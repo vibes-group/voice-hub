@@ -9,6 +9,7 @@ import { useScreenShareStore } from '../store/useScreenShareStore';
 import { useAudioEngine } from './useAudioEngine';
 import { preloadEngine, isEngineReady, formatEngine } from '../audio/engine';
 import { useSFU } from './useSFU';
+import { CALL_MOVED_TEXT } from './useLurkerWS';
 import {
   loadOrCreateDisplayName,
   makeGuestName,
@@ -310,6 +311,32 @@ export function useSessionManager({
     }),
   );
 
+  const handleLeave = useCallback(() => {
+    userLeavingRef.current = true;
+    reconnectSchedulerRef.current.reset();
+    sfu.disconnect();
+    audio.fullCleanup();
+    micGraphRef.current = null;
+    peerIdRef.current = null;
+    useScreenShareStore.getState().clearShares();
+    useScreenShareStore.getState().setMyStatus('idle');
+    const prev = useStore.getState().participants;
+    const nextRec: Record<string, ParticipantUI> = {};
+    for (const [id, p] of Object.entries(prev)) {
+      if (p.isSelf) {
+        nextRec[id] = { ...p, chatOnly: true, speaking: false, hasStream: false };
+      }
+    }
+    useStore.setState({ participants: nextRec });
+    getStore().setJoinState('idle');
+    getStore().setStatus('Отключено');
+  }, [sfu, audio, getStore]);
+
+  const handleReplaced = useCallback((): void => {
+    handleLeave();
+    getStore().setStatus(CALL_MOVED_TEXT);
+  }, [handleLeave, getStore]);
+
   const connectSfu = useCallback(
     async (graph: MicGraph, display: string, socket?: WebSocket): Promise<void> => {
       const cfg = configRef.current;
@@ -323,6 +350,7 @@ export function useSessionManager({
           handleChatReceive,
           handleChatDelete,
           handlePingReceive,
+          handleReplaced,
           peerIdRef,
           clientIdRef,
           reconnectSchedulerRef,
@@ -346,33 +374,12 @@ export function useSessionManager({
         client.sendSetState(s.selfMuted, s.deafened);
       }
     },
-    [audio, sfu, handleChatReceive, handleChatDelete, handlePingReceive],
+    [audio, sfu, handleChatReceive, handleChatDelete, handlePingReceive, handleReplaced],
   );
 
   useEffect(() => {
     connectSfuRef.current = connectSfu;
   }, [connectSfu]);
-
-  const handleLeave = useCallback(() => {
-    userLeavingRef.current = true;
-    reconnectSchedulerRef.current.reset();
-    sfu.disconnect();
-    audio.fullCleanup();
-    micGraphRef.current = null;
-    peerIdRef.current = null;
-    useScreenShareStore.getState().clearShares();
-    useScreenShareStore.getState().setMyStatus('idle');
-    const prev = useStore.getState().participants;
-    const nextRec: Record<string, ParticipantUI> = {};
-    for (const [id, p] of Object.entries(prev)) {
-      if (p.isSelf) {
-        nextRec[id] = { ...p, chatOnly: true, speaking: false, hasStream: false };
-      }
-    }
-    useStore.setState({ participants: nextRec });
-    getStore().setJoinState('idle');
-    getStore().setStatus('Отключено');
-  }, [sfu, audio, getStore]);
 
   const handleJoin = useCallback(
     async (name: string) => {

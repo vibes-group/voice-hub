@@ -17,7 +17,7 @@ export type ChatOnlyHandlers = {
   onChat: (data: ChatPayload) => void;
   onChatDeleted: (data: ChatDeletedPayload) => void;
   onPing: (data: PingPayload) => void;
-  onClose: () => void;
+  onClose: (code: number) => void;
   onError: (err: unknown) => void;
 };
 
@@ -92,8 +92,9 @@ export function createChatClient(on: Partial<ChatOnlyHandlers> = {}): ChatOnlyCl
         }
       };
 
-      socket.onclose = () => {
-        if (!stopped) on.onClose?.();
+      socket.onclose = (event) => {
+        clearTimeout(timer);
+        if (!stopped) on.onClose?.(event.code);
       };
 
       socket.onmessage = (event) => {

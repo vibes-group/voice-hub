@@ -52,7 +52,7 @@ class StubWebSocket {
 
   onopen: ((this: StubWebSocket) => void) | null = null;
   onerror: ((this: StubWebSocket, ev: unknown) => void) | null = null;
-  onclose: ((this: StubWebSocket) => void) | null = null;
+  onclose: ((this: StubWebSocket, ev: { code: number }) => void) | null = null;
   onmessage: ((this: StubWebSocket, ev: { data: string }) => void) | null = null;
 
   constructor(_url: string) {
@@ -224,8 +224,25 @@ describe('createSFUClient.connect() with an early socket', () => {
     await Promise.resolve();
     const p = createSFUClient().connect(options(socket));
     socket.close();
-    socket.onclose?.call(socket);
+    socket.onclose?.call(socket, { code: 1005 });
     await connectAndWelcome(p);
     expect(events(lastWs)).toEqual(['hello']);
   });
+});
+
+it('reports a call taken over by another tab instead of a lost connection', async () => {
+  const onState = vi.fn();
+  const onReplaced = vi.fn();
+  const connected = createSFUClient({ onState, onReplaced }).connect({
+    wsUrl: 'ws://localhost:8080/sfu',
+    iceServers: [],
+    localStream: new StubMediaStream() as unknown as MediaStream,
+    displayName: 'Alice',
+    clientId: 'client-abc',
+  });
+  await connectAndWelcome(connected);
+  onState.mockClear();
+  lastWs?.onclose?.call(lastWs, { code: 4000 });
+  expect(onReplaced).toHaveBeenCalledOnce();
+  expect(onState).not.toHaveBeenCalled();
 });

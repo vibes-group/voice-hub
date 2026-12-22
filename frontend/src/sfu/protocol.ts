@@ -325,6 +325,11 @@ export type PingPayload = {
 
 // Discriminated union — all server→client variants
 
+// Close codes for several tabs of one browser; see backend/src/sfu/mod.rs.
+// Reconnecting on CLOSE_REPLACED would evict the other tab right back.
+export const CLOSE_REPLACED = 4000;
+export const CLOSE_IN_CALL = 4001;
+
 export type ServerMessage =
   | { event: 'welcome'; data: WelcomePayload }
   | { event: 'peer-joined'; data: PeerInfo }

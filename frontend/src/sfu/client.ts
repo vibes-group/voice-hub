@@ -14,6 +14,7 @@ import {
   type ScreenShareErrorPayload,
   type ScreenVideoCodec,
   type ClientMessage,
+  CLOSE_REPLACED,
   isScreenVideoCodec,
 } from './protocol';
 export type { ChatOnlyHandlers, ChatOnlyConnectOptions, ChatOnlyClient } from './chat-client';
@@ -37,6 +38,8 @@ export const SCREEN_SHARE_NO_CODEC = 'SCREEN_SHARE_NO_CODEC';
 
 export type SFUHandlers = {
   onState: (state: string) => void;
+  /** Another tab took the call over; no `closed` state follows. */
+  onReplaced: () => void;
   onWelcome: (data: WelcomePayload) => void;
   onPeerJoined: (data: PeerInfo) => void;
   onPeerLeft: (data: PeerLeftPayload) => void;
@@ -240,10 +243,14 @@ export function createSFUClient(on: Partial<SFUHandlers> = {}): SFUClient {
           }
         };
 
-        socket.onclose = () => {
+        socket.onclose = (event) => {
           if (stopped) return;
+          if (event.code === CLOSE_REPLACED) {
+            clearTimeout(timer);
+            on.onReplaced?.();
+          }
           // The server hangs up on a socket that waited too long for hello.
-          if (socket === early && !resolved) attach(new WebSocket(opts.wsUrl));
+          else if (socket === early && !resolved) attach(new WebSocket(opts.wsUrl));
           else on.onState?.('closed');
         };
 

@@ -81,17 +81,23 @@ impl Ws {
         assert!(r.is_err(), "unexpected event: {r:?}");
     }
 
-    async fn closed(&mut self) -> bool {
+    /// Close code, 0 when the socket ended without one; None when it stays open.
+    async fn close_code(&mut self) -> Option<u16> {
         tokio::time::timeout(WAIT, async {
             loop {
                 match self.ws.next().await {
-                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return true,
+                    Some(Ok(Message::Close(Some(f)))) => return f.code.into(),
+                    None | Some(Err(_)) | Some(Ok(Message::Close(None))) => return 0,
                     _ => {}
                 }
             }
         })
         .await
-        .unwrap_or(false)
+        .ok()
+    }
+
+    async fn closed(&mut self) -> bool {
+        self.close_code().await.is_some()
     }
 }
 
@@ -180,6 +186,32 @@ async fn chat_attachments() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tabs_of_one_client() {
+    let (e, port, c) = served().await;
+    let names = || e.app.rooms["room1"].peers().into_iter().map(|p| p.display_name).collect::<Vec<_>>();
+
+    // Idle tabs: the last one opened wins.
+    let (mut idle1, _) = Ws::join(port, &c, "idle1", "ca", true).await;
+    let (mut idle2, _) = Ws::join(port, &c, "idle2", "ca", true).await;
+    assert_eq!(idle1.close_code().await, Some(super::CLOSE_REPLACED));
+
+    // Joining the call in any tab closes the idle one.
+    let (mut call1, _) = Ws::join(port, &c, "call1", "ca", false).await;
+    assert_eq!(idle2.close_code().await, Some(super::CLOSE_REPLACED));
+
+    // Another tab just opened leaves the call alone.
+    let mut idle3 = Ws::open(port, &c, "room1").await;
+    idle3.send("hello", json!({ "displayName": "idle3", "clientId": "ca", "chatOnly": true })).await;
+    assert_eq!(idle3.close_code().await, Some(super::CLOSE_IN_CALL));
+    assert_eq!(names(), ["call1"]);
+
+    // Joining from it moves the call.
+    let (_call2, _) = Ws::join(port, &c, "call2", "ca", false).await;
+    assert_eq!(call1.close_code().await, Some(super::CLOSE_REPLACED));
+    assert_eq!(names(), ["call2"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn eviction_state_and_ping() {
     let (_e, port, c) = served().await;
     let (mut a, a_id) = Ws::join(port, &c, "alice", "ca", false).await;
@@ -190,7 +222,7 @@ async fn eviction_state_and_ping() {
     let (mut b2, b2_id) = Ws::join(port, &c, "bob", "cb", false).await;
     assert_eq!(a.expect("peer-left").await["id"], b1_id);
     assert_eq!(a.expect("peer-joined").await["id"], b2_id);
-    assert!(b1.closed().await, "evicted socket is closed");
+    assert_eq!(b1.close_code().await, Some(super::CLOSE_REPLACED));
 
     b2.send("set-state", json!({ "selfMuted": true, "deafened": false })).await;
     assert_eq!(a.expect("peer-state").await, json!({ "id": b2_id, "selfMuted": true, "deafened": false }));
