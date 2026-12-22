@@ -218,7 +218,15 @@ async fn static_gate_and_misc() {
     assert_eq!(r.headers()[header::LOCATION], "/login.html");
     assert_eq!(r.headers()["permissions-policy"], "geolocation=(), payment=()");
     assert_eq!(e.get("/login.html", None).await.status(), StatusCode::OK);
-    assert_eq!(e.get("/connect.html", Some(&e.admin_cookie())).await.status(), StatusCode::NOT_FOUND);
+
+    std::fs::create_dir(e.dir.join("web/assets")).unwrap();
+    std::fs::write(e.dir.join("web/assets/a.js"), "plain").unwrap();
+    std::fs::write(e.dir.join("web/assets/a.js.br"), "brotli").unwrap();
+    let r = e.call(Method::GET, "/assets/a.js", None, &[("accept-encoding", "gzip, br")], "").await;
+    assert_eq!(r.headers()[header::CONTENT_ENCODING], "br");
+    assert_eq!(text(r).await, "brotli");
+    assert_eq!(text(e.get("/assets/a.js", None).await).await, "plain");
+
     let r = e.get("/", Some(&e.user_cookie(1))).await;
     assert_eq!(text(r).await, "<html>app</html>");
     assert_eq!(e.get("/index.html", Some(&e.user_cookie(1))).await.headers()[header::LOCATION], "./");

@@ -19,6 +19,7 @@ import {
 import type { Attachment, ChatPayload, ChatDeletedPayload, PingPayload } from '../sfu/protocol';
 import type { ShareMode } from '../screenshare/params';
 import { SCREEN_SHARE_NO_CODEC } from '../sfu/client';
+import { closeWebSocket } from '../sfu/chat-client';
 import { playPing } from '../audio/feedback-sounds';
 import { flashAttention } from '../utils/tray';
 import { flashFavicon } from '../utils/favicon';
@@ -310,7 +311,7 @@ export function useSessionManager({
   );
 
   const connectSfu = useCallback(
-    async (graph: MicGraph, display: string): Promise<void> => {
+    async (graph: MicGraph, display: string, socket?: WebSocket): Promise<void> => {
       const cfg = configRef.current;
       if (!cfg) throw new Error('Config not loaded');
 
@@ -335,6 +336,7 @@ export function useSessionManager({
         localStream: graph.processedLocalStream,
         displayName: display,
         clientId: clientIdRef.current,
+        socket,
       });
 
       const s = useStore.getState();
@@ -406,6 +408,9 @@ export function useSessionManager({
         void preloadEngine(targetEngine);
       }
 
+      // Its handshake overlaps the mic and denoiser setup; nobody sees us in
+      // the room until hello goes out over it.
+      const socket = new WebSocket(buildWsUrl(roomSlugRef.current));
       try {
         const graph = await audio.prepareLocalAudio(initialEngine, (stage) => {
           if (stage === 'mic-ready' && initialEngine !== 'off') {
@@ -415,7 +420,7 @@ export function useSessionManager({
         micGraphRef.current = graph;
 
         getStore().setStatus('Подключаюсь…');
-        await connectSfu(graph, display);
+        await connectSfu(graph, display, socket);
 
         getStore().setJoinState('joined');
         if (denoiserReady) {
@@ -444,6 +449,7 @@ export function useSessionManager({
 
         attachSpeakingLoop(graph);
       } catch (error) {
+        closeWebSocket(socket);
         handleLeave();
         getStore().setStatus(error instanceof Error ? error.message : String(error), true);
       }

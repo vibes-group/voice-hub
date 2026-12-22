@@ -70,6 +70,8 @@ export type ConnectOptions = {
   localStream: MediaStream;
   displayName: string;
   clientId: string;
+  /** Opened ahead of time to `wsUrl`; replaced if it has closed since. */
+  socket?: WebSocket;
 };
 
 export type SFUClient = {
@@ -212,46 +214,57 @@ export function createSFUClient(on: Partial<SFUHandlers> = {}): SFUClient {
         }
       }, 10000);
 
-      const socket = new WebSocket(opts.wsUrl);
-      ws = socket;
+      const early = opts.socket;
+      if (early && early.readyState <= WebSocket.OPEN) attach(early);
+      else attach(new WebSocket(opts.wsUrl));
 
-      socket.onopen = () => {
-        on.onState?.('connecting');
-        socket.send(
-          JSON.stringify({
-            event: 'hello',
-            data: { displayName: opts.displayName ?? '', clientId: opts.clientId },
-          }),
-        );
-      };
+      function attach(socket: WebSocket): void {
+        ws = socket;
 
-      socket.onerror = (event) => {
-        on.onError?.(event);
-        if (!resolved) {
-          resolved = true;
-          clearTimeout(timer);
-          reject(new Error('sfu-client: websocket error'));
-        }
-      };
+        const hello = () => {
+          on.onState?.('connecting');
+          socket.send(
+            JSON.stringify({
+              event: 'hello',
+              data: { displayName: opts.displayName ?? '', clientId: opts.clientId },
+            }),
+          );
+        };
 
-      socket.onclose = () => {
-        if (!stopped) on.onState?.('closed');
-      };
+        socket.onerror = (event) => {
+          on.onError?.(event);
+          if (!resolved && socket !== early) {
+            resolved = true;
+            clearTimeout(timer);
+            reject(new Error('sfu-client: websocket error'));
+          }
+        };
 
-      socket.onmessage = async (event) => {
-        const msg = parseServerMessage(event.data as string);
-        if (!msg) return;
-        try {
-          await handleServerMessage(msg);
-        } catch (err) {
-          on.onError?.(err);
-        }
-        if (msg.event === 'welcome' && !resolved) {
-          resolved = true;
-          clearTimeout(timer);
-          resolve();
-        }
-      };
+        socket.onclose = () => {
+          if (stopped) return;
+          // The server hangs up on a socket that waited too long for hello.
+          if (socket === early && !resolved) attach(new WebSocket(opts.wsUrl));
+          else on.onState?.('closed');
+        };
+
+        socket.onmessage = async (event) => {
+          const msg = parseServerMessage(event.data as string);
+          if (!msg) return;
+          try {
+            await handleServerMessage(msg);
+          } catch (err) {
+            on.onError?.(err);
+          }
+          if (msg.event === 'welcome' && !resolved) {
+            resolved = true;
+            clearTimeout(timer);
+            resolve();
+          }
+        };
+
+        if (socket.readyState === WebSocket.OPEN) hello();
+        else socket.onopen = hello;
+      }
     });
   }
 

@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use str0m::config::DtlsVersion;
 use str0m::format::{Codec, CodecConfig, CodecSpec, FormatParams, PayloadParams};
 use str0m::media::{Frequency, Pt};
 use str0m::rtp::{Extension, ExtensionSerializer, ExtensionValues};
@@ -76,6 +77,8 @@ fn build_cfg(socket: &MuxSocket, stats: bool, av1: bool, audio_only: bool) -> (R
     let creds = IceCreds { ufrag: ufrag.clone(), pass: hex(&random_bytes::<16>()) };
     let mut cfg = RtcConfig::new()
         .set_rtp_mode(true)
+        // 1.3 connects one round trip sooner; older browsers still get 1.2.
+        .set_dtls_version(DtlsVersion::Auto)
         .set_local_ice_credentials(creds)
         .clear_codecs()
         .set_send_buffer_video(VIDEO_SEND_BUFFER)

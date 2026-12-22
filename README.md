@@ -42,6 +42,7 @@ cd frontend && npm install && npm run dev
 Desktop-клиент (`src-tauri/`) локально:
 
 ```bash
+(cd frontend && npm install && npm run build -- --mode desktop)
 cd src-tauri
 cargo install tauri-cli --version '^2'
 cargo tauri dev

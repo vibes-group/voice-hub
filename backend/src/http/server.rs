@@ -232,10 +232,6 @@ async fn route(app: Arc<App>, mut req: Req, peer: SocketAddr) -> Resp {
 /// the login page.
 async fn static_files(app: &App, req: Req) -> Resp {
     let path = req.uri().path();
-    // connect.html is Tauri-only; hide it from browsers.
-    if path == "/connect.html" {
-        return not_found();
-    }
     let public = matches!(
         path,
         "/login.html"

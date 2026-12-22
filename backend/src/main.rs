@@ -113,7 +113,7 @@ async fn main() {
     log!("frontend version: {version}");
 
     let app = Arc::new(App {
-        static_files: ServeDir::new(&cfg.web_dir),
+        static_files: ServeDir::new(&cfg.web_dir).precompressed_br(),
         // Global per-IP backstop over /api, above the per-login limiter.
         api_limiter: ratelimit::Limiter::new(ratelimit::Config::new(5.0, 60)),
         limiter: AuthLimiter::new(10, Duration::from_secs(15 * 60)),
@@ -187,6 +187,9 @@ where
         + 'static,
     S::Future: Send + 'static,
 {
+    // Signaling comes in bursts of small frames; Nagle can hold the second one
+    // for the peer's delayed ACK, 40 ms.
+    let _ = tcp.set_nodelay(true);
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder.http1().timer(TokioTimer::new()).header_read_timeout(HEADER_READ_TIMEOUT);
     let conn = builder.serve_connection_with_upgrades(TokioIo::new(tcp), svc).into_owned();

@@ -75,7 +75,7 @@ pub async fn env_with(files_cfg: impl FnOnce(PathBuf) -> filestore::Config) -> E
         })
         .collect();
     let app = Arc::new(App {
-        static_files: ServeDir::new(&cfg.web_dir),
+        static_files: ServeDir::new(&cfg.web_dir).precompressed_br(),
         api_limiter: ratelimit::Limiter::new(ratelimit::Config::new(5.0, 60)),
         limiter: AuthLimiter::new(10, Duration::from_secs(900)),
         ws_registry: WsRegistry::default(),

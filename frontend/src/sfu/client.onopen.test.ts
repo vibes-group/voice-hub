@@ -47,7 +47,7 @@ class StubWebSocket {
   static readonly CLOSING = 2;
   static readonly CLOSED = 3;
 
-  readyState = StubWebSocket.OPEN;
+  readyState = StubWebSocket.CONNECTING;
   readonly sentMessages: WsMessage[] = [];
 
   onopen: ((this: StubWebSocket) => void) | null = null;
@@ -57,6 +57,8 @@ class StubWebSocket {
 
   constructor(_url: string) {
     queueMicrotask(() => {
+      if (this.readyState !== StubWebSocket.CONNECTING) return;
+      this.readyState = StubWebSocket.OPEN;
       this.onopen?.call(this);
     });
   }
@@ -185,5 +187,45 @@ describe('createChatClient.connect() onopen', () => {
     });
 
     client.disconnect();
+  });
+});
+
+describe('createSFUClient.connect() with an early socket', () => {
+  const options = (socket: StubWebSocket) => ({
+    wsUrl: 'ws://localhost:8080/sfu',
+    iceServers: [],
+    localStream: { getTracks: () => [] } as unknown as MediaStream,
+    displayName: 'Alice',
+    clientId: 'client-abc',
+    socket: socket as unknown as WebSocket,
+  });
+
+  const events = (socket: StubWebSocket | null) => socket?.sentMessages.map((m) => m.event);
+
+  it('says hello over a socket that is already open', async () => {
+    const socket = new StubWebSocket('');
+    await Promise.resolve();
+    const p = createSFUClient().connect(options(socket));
+    expect(events(socket)).toEqual(['hello']);
+    socket.injectMessage('welcome', WELCOME_PAYLOAD);
+    await p;
+  });
+
+  it('opens a new socket when the early one has closed', async () => {
+    const socket = new StubWebSocket('');
+    socket.close();
+    await connectAndWelcome(createSFUClient().connect(options(socket)));
+    expect(events(socket)).toEqual([]);
+    expect(events(lastWs)).toEqual(['hello']);
+  });
+
+  it('starts over when the early one closes before welcome', async () => {
+    const socket = new StubWebSocket('');
+    await Promise.resolve();
+    const p = createSFUClient().connect(options(socket));
+    socket.close();
+    socket.onclose?.call(socket);
+    await connectAndWelcome(p);
+    expect(events(lastWs)).toEqual(['hello']);
   });
 });
