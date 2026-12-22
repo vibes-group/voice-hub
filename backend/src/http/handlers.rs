@@ -20,8 +20,12 @@ use crate::{log, turn, util};
 /// brief reconnects.
 const TURN_CREDS_TTL: Duration = Duration::from_secs(6 * 3600);
 const MAX_CONN_PASS_TTL: Duration = Duration::from_secs(366 * 24 * 3600);
-/// Go's ParseForm cap on urlencoded bodies.
-const MAX_FORM_BYTES: usize = 10 << 20;
+/// Forms carry a password or a label.
+const MAX_FORM_BYTES: usize = 64 << 10;
+
+/// Each argon2 check takes 64 MiB, so a burst of logins must queue instead of
+/// running the container out of memory.
+static LOGIN_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// Fingerprints the deployed frontend by hashing index.html; Vite's hashed
 /// asset URLs make any rebuild shift it.
@@ -102,12 +106,15 @@ async fn post_form(req: Req) -> Result<HashMap<String, String>, ()> {
 }
 
 /// POST /api/login: admin password first, then any connection password.
-pub async fn login(app: &App, req: Req, peer: SocketAddr) -> Resp {
+pub async fn login(app: &Arc<App>, req: Req, peer: SocketAddr) -> Resp {
     let ip = client_ip(peer, req.headers(), &app.cfg.trusted_proxies);
-    if app.limiter.blocked(&ip) {
+    let too_many = || {
         let mut r = error(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts");
         r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("900"));
-        return r;
+        r
+    };
+    if app.limiter.blocked(&ip) {
+        return too_many();
     }
     let Ok(form) = post_form(req).await else {
         return error(StatusCode::BAD_REQUEST, "bad request");
@@ -117,23 +124,33 @@ pub async fn login(app: &App, req: Req, peer: SocketAddr) -> Resp {
         app.limiter.fail(&ip);
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    // argon2 is CPU-bound (~50 ms per hash); keep it off the async workers.
-    let check = {
-        let hash = app.cfg.admin_password_hash.clone();
-        let pass = pass.clone();
-        tokio::task::spawn_blocking(move || password::verify(&hash, &pass))
-    };
-    if check.await.unwrap_or(false) {
-        app.limiter.success(&ip);
-        return with_cookie(session::session_cookie(app.cfg.cookie_secure, &app.session_secret, Role::Admin, 0, &app.admin_ver, ""));
+    let slot = LOGIN_SLOTS.acquire().await.expect("never closed");
+    // Failures ahead in the queue may have blocked this IP by now.
+    if app.limiter.blocked(&ip) {
+        return too_many();
     }
-    let verified = tokio::task::block_in_place(|| app.conn_pass.verify(&pass));
-    if let Some((entry_id, gen_)) = verified {
-        app.limiter.success(&ip);
-        return with_cookie(session::session_cookie(app.cfg.cookie_secure, &app.session_secret, Role::User, gen_, "", &entry_id));
+    // argon2 is CPU-bound (~50 ms per hash); keep it off the async workers. The
+    // slot and the failure count live in the job: it outlasts an aborted request.
+    let app = app.clone();
+    let cookie = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let secure = app.cfg.cookie_secure;
+        let cookie = if password::verify(&app.cfg.admin_password_hash, &pass) {
+            Some(session::session_cookie(secure, &app.session_secret, Role::Admin, 0, &app.admin_ver, ""))
+        } else {
+            let entry = app.conn_pass.verify(&pass);
+            entry.map(|(id, gen_)| session::session_cookie(secure, &app.session_secret, Role::User, gen_, "", &id))
+        };
+        match cookie {
+            Some(_) => app.limiter.success(&ip),
+            None => app.limiter.fail(&ip),
+        }
+        cookie
+    });
+    match cookie.await {
+        Ok(Some(cookie)) => with_cookie(cookie),
+        _ => error(StatusCode::UNAUTHORIZED, "unauthorized"),
     }
-    app.limiter.fail(&ip);
-    error(StatusCode::UNAUTHORIZED, "unauthorized")
 }
 
 fn with_cookie(cookie: String) -> Resp {

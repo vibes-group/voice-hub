@@ -256,3 +256,18 @@ async fn api_rate_limit() {
     // Non-API paths are exempt.
     assert_eq!(e.get("/healthz", None).await.status(), StatusCode::OK);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aborted_logins_count_as_failures() {
+    let e = env().await;
+    let form = [("content-type", "application/x-www-form-urlencoded")];
+    // The three hashes behind a wrong password take far longer than this.
+    let abort = Duration::from_millis(30);
+    let blocked = async {
+        while !e.app.limiter.blocked("127.0.0.1") {
+            let login = e.call(Method::POST, "/api/login", None, &form, "password=wrong");
+            let _ = tokio::time::timeout(abort, login).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), blocked).await.expect("aborted attempts never counted");
+}
