@@ -44,6 +44,8 @@ pub type SharedState = Arc<Mutex<ListenerState>>;
 
 pub fn start(app: AppHandle, state: SharedState) {
     std::thread::spawn(move || {
+        #[cfg(windows)]
+        raise_thread_priority();
         let result = rdev::listen(move |event: Event| {
             let mut s = state.lock().unwrap_or_else(|p| {
                 log::error!("listener: state mutex poisoned, recovering stale state");
@@ -55,6 +57,30 @@ pub fn start(app: AppHandle, state: SharedState) {
             log::error!("rdev listen failed: {err:?}");
         }
     });
+}
+
+/// Windows holds every mouse move and key press in the system until our hook
+/// has seen it. At normal priority a game that keeps all cores busy starves
+/// this thread and the cursor lags by tens of milliseconds.
+#[cfg(windows)]
+fn raise_thread_priority() {
+    use std::ffi::c_void;
+
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+    }
+
+    // SAFETY: the pseudo-handle of the current thread is always valid.
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } == 0 {
+        log::warn!(
+            "listener: SetThreadPriority: {}",
+            std::io::Error::last_os_error()
+        );
+    }
 }
 
 fn handle_event(state: &mut ListenerState, app: &AppHandle, event: &Event) {
