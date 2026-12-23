@@ -108,6 +108,8 @@ pub fn run() {
                 .resizable(false)
                 .maximizable(false)
                 .visible(!start_hidden)
+                // Hidden, it would still take the focus from the window in use.
+                .focused(!start_hidden)
                 // Let the webview keep HTML5 drag-and-drop events (chat file
                 // drop) instead of the native handler swallowing them.
                 .disable_drag_drop_handler()
