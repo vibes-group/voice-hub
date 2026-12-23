@@ -149,12 +149,11 @@ export function useAudioEngine() {
   const prepareLocalAudio = useCallback(
     async (engine: EngineKind, onProgress?: (stage: 'mic-ready') => void) => {
       void preloadEngine(engine);
-      const ctxPromise = (async () => {
-        const ctx = createLocalAudioContext();
-        await ctx.resume();
-        return ctx;
-      })();
-      const [, ctx] = await Promise.all([acquireMic(engine), ctxPromise]);
+      const ctx = createLocalAudioContext();
+      // buildGraph resumes the context, and only then: without a click on the
+      // page (a rejoin after a reload) Chrome lets audio run once the page uses
+      // the microphone, and an earlier resume() never settles.
+      await acquireMic(engine);
       onProgress?.('mic-ready');
       return buildGraph(engine, ctx);
     },
