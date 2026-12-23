@@ -671,6 +671,10 @@ export function createSFUClient(on: Partial<SFUHandlers> = {}): SFUClient {
       selfBrowserSurface: 'exclude',
       surfaceSwitching: 'include',
     } as DisplayMediaStreamOptions);
+    if (stopped) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw new DOMException('the call ended during the picker', 'AbortError');
+    }
 
     const videoTrack = stream.getVideoTracks()[0];
     if (!videoTrack) {
