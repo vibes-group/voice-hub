@@ -16,7 +16,7 @@ import {
   type Attachment,
   type AttachmentKind,
 } from '../sfu/protocol';
-import { loadOrCreateClientId } from '../utils/storage';
+import { compareChat, loadOrCreateClientId } from '../utils/storage';
 import { Send, Info, Paperclip, X, Trash2, WifiOff, Download } from 'lucide-react';
 import { isTauri } from '../utils/tauri';
 import {
@@ -155,7 +155,7 @@ export function ChatPanel({ roomId, onSend, onDelete }: Props) {
 
   // Hydrate persisted history on mount so chat is visible before joining.
   useEffect(() => {
-    loadChatRoom(roomId);
+    void loadChatRoom(roomId);
   }, [roomId, loadChatRoom]);
 
   // Evict over-budget cached blobs once per mount, marking the evicted
@@ -432,17 +432,7 @@ export function ChatPanel({ roomId, onSend, onDelete }: Props) {
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
   const visible = useMemo<VisibleMessage[]>(() => {
-    // Order by the server-assigned ULID `id` — it's lexicographically sortable
-    // by creation time, so every client (and a reconnecting client merging
-    // persisted history) shows the same order regardless of WS/load jitter.
-    // Pending optimistic messages have no server id yet, so keep them at the
-    // tail as the just-sent entries.
-    const ordered = [...messages].sort((a, b) => {
-      if (Boolean(a.pending) !== Boolean(b.pending)) return a.pending ? 1 : -1;
-      if (a.pending) return 0; // both pending → stable sort keeps send order
-      return a.id.localeCompare(b.id);
-    });
-    const tail = ordered.slice(-MAX_DISPLAY);
+    const tail = [...messages].sort(compareChat).slice(-MAX_DISPLAY);
     return tail.map((msg, i) => {
       const prev = i > 0 ? tail[i - 1] : null;
       const sameSender =

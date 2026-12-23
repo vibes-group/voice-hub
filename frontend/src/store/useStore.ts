@@ -19,10 +19,13 @@ import {
   saveRoomSlug,
   loadChatHistory,
   saveChatHistory,
+  deleteFromChatHistory,
+  mergeChat,
   deleteDroppedBlobs,
   loadPeerLabel,
   type PersistedChatMessage,
 } from '../utils/storage';
+import { onePerClient } from '../utils/onePerClient';
 import type { RoomSlug } from '../rooms';
 import type { Attachment } from '../sfu/protocol';
 
@@ -66,7 +69,7 @@ let sortedCache: SortedCache | null = null;
 
 function getSortedCache(participants: Record<string, ParticipantUI>): SortedCache {
   if (sortedCache && sortedCache.source === participants) return sortedCache;
-  const all = Object.values(participants);
+  const all = onePerClient(Object.values(participants));
   sortedCache = {
     source: participants,
     voice: all.filter((p) => !p.chatOnly).sort(compareParticipants),
@@ -161,7 +164,7 @@ export interface AppState {
   // Chat — per-room message history. roomId matches the SFU room / host.
   chatByRoom: Record<string, ChatMessage[]>;
   // Load persisted history for a room on join.
-  loadChatRoom: (roomId: string) => void;
+  loadChatRoom: (roomId: string) => Promise<void>;
   // Append an optimistic (pending) outgoing message before the server echoes it.
   chatSendOptimistic: (roomId: string, msg: ChatMessage) => void;
   // Reconcile server echo: replace pending entry matching clientMsgId, or append.
@@ -320,17 +323,6 @@ export const useStore = create<AppState>((set, get) => ({
         if (stored) merged.localLabel = stored;
       }
       const next = { ...s.participants, [partial.id]: merged };
-      // Mirror server-side eviction: a peer arriving with a clientId already
-      // held by another entry replaces that entry (e.g. voice → lurker
-      // transition where peer-joined Y can race peer-left X). Keeps the
-      // roster consistent even if broadcast order at the source is loose.
-      if (partial.clientId) {
-        for (const id of Object.keys(next)) {
-          if (id !== partial.id && next[id].clientId === partial.clientId) {
-            delete next[id];
-          }
-        }
-      }
       result = merged;
       return { participants: next };
     });
@@ -352,18 +344,14 @@ export const useStore = create<AppState>((set, get) => ({
     }),
 
   chatByRoom: {},
-  loadChatRoom: (roomId) => {
-    void loadChatHistory(roomId).then((loaded) => {
-      set((s) => {
-        const existing = s.chatByRoom[roomId] ?? [];
-        if (existing.length === 0) return { chatByRoom: { ...s.chatByRoom, [roomId]: loaded } };
-        // Messages may arrive during the async load — keep them. History
-        // (older) goes first, live entries after, deduped by id.
-        const seen = new Set(existing.map((m) => m.id));
-        const merged = [...loaded.filter((m) => !seen.has(m.id)), ...existing];
-        return { chatByRoom: { ...s.chatByRoom, [roomId]: merged } };
-      });
-    });
+  loadChatRoom: async (roomId) => {
+    const loaded = await loadChatHistory(roomId);
+    set((s) => ({
+      chatByRoom: {
+        ...s.chatByRoom,
+        [roomId]: mergeChat(loaded, s.chatByRoom[roomId] ?? []),
+      },
+    }));
   },
   chatSendOptimistic: (roomId, msg) =>
     set((s) => ({
@@ -372,6 +360,8 @@ export const useStore = create<AppState>((set, get) => ({
   chatReceive: (roomId, msg) =>
     set((s) => {
       const existing = s.chatByRoom[roomId] ?? [];
+      // The server answers a retry of a delivered message with the original.
+      if (existing.some((m) => m.id === msg.id)) return {};
       const idx = msg.clientMsgId
         ? existing.findIndex((m) => m.clientMsgId === msg.clientMsgId && m.pending)
         : -1;
@@ -429,7 +419,7 @@ export const useStore = create<AppState>((set, get) => ({
     });
     if (!removed) return;
     deleteDroppedBlobs([removed]);
-    void saveChatHistory(roomId, useStore.getState().chatByRoom[roomId] ?? []);
+    void deleteFromChatHistory(roomId, id);
   },
   persistChat: (roomId) => {
     const msgs = useStore.getState().chatByRoom[roomId];

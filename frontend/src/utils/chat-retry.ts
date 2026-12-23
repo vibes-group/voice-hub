@@ -4,16 +4,25 @@ import { TEMP_UPLOAD_PREFIX } from './uploadFile';
 
 const RETRY_WINDOW_MS = 5 * 60 * 1000;
 
+// After (re)connecting: picks up what other tabs saved while this one was away,
+// then retries what is still pending. `currentSend` is asked after the load; it
+// returns undefined once the connection has been replaced.
+export async function syncChat(
+  roomId: string,
+  ourClientId: string,
+  currentSend: () => ((payload: ChatSendPayload) => void) | undefined,
+): Promise<void> {
+  await useStore.getState().loadChatRoom(roomId);
+  retryPendingChats(currentSend(), ourClientId);
+}
+
 // Re-send our own pending chat messages whose echo we never received (lost
 // during a prior WS rotation, e.g. lurker → voice transition). Capped at the
 // retry window so ancient failures don't keep getting retried.
 //
-// Server doesn't dedup by clientMsgId, so a duplicate retry could land twice
-// in the worst case. Tight window keeps that rare. The receive path uses
-// clientMsgId to reconcile the optimistic entry, so the first echo back wins
-// (subsequent echo-of-duplicate appends as a separate message — acceptable
-// trade-off vs. losing the message entirely).
-export function retryPendingChats(
+// Retrying a message that did get through, or that another tab retries too, is
+// safe: the server recognizes its clientMsgId and only echoes the original back.
+function retryPendingChats(
   send: ((payload: ChatSendPayload) => void) | undefined,
   ourClientId: string,
 ): void {

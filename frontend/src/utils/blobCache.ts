@@ -157,11 +157,22 @@ export async function getChatRecord<T>(roomId: string): Promise<T | undefined> {
   }
 }
 
-/** Overwrites a room's stored value. Fails soft. */
-export async function putChatRecord(roomId: string, value: unknown): Promise<void> {
+/** Rewrites a room's stored value in one transaction, so tabs don't undo each other. Fails soft. */
+export async function updateChatRecord<T>(
+  roomId: string,
+  update: (stored: T | undefined) => T,
+): Promise<void> {
   if (!supported()) return;
   try {
-    await request('readwrite', (s) => s.put(value, roomId), CHAT_STORE);
+    const db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(CHAT_STORE, 'readwrite');
+      const store = tx.objectStore(CHAT_STORE);
+      const stored = store.get(roomId) as IDBRequest<T | undefined>;
+      stored.onsuccess = () => store.put(update(stored.result), roomId);
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
   } catch {
     /* best effort */
   }

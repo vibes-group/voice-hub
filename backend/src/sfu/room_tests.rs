@@ -123,6 +123,7 @@ async fn lurker_roster_and_chat() {
     assert_eq!(ma["text"], "hi all");
     assert_eq!(ma["from"], l_id);
     assert_eq!(ma["senderName"], "lurk");
+    assert_eq!(ma["senderClientId"], "cl");
     assert_eq!(ma["clientMsgId"], "m1");
     assert_eq!(ma["id"].as_str().unwrap().len(), 26);
 
@@ -190,25 +191,45 @@ async fn tabs_of_one_client() {
     let (e, port, c) = served().await;
     let names = || e.app.rooms["room1"].peers().into_iter().map(|p| p.display_name).collect::<Vec<_>>();
 
-    // Idle tabs: the last one opened wins.
-    let (mut idle1, _) = Ws::join(port, &c, "idle1", "ca", true).await;
-    let (mut idle2, _) = Ws::join(port, &c, "idle2", "ca", true).await;
-    assert_eq!(idle1.close_code().await, Some(super::CLOSE_REPLACED));
-
-    // Joining the call in any tab closes the idle one.
+    // Chat works in every tab, before and during a call.
+    let (mut chat1, _) = Ws::join(port, &c, "chat1", "ca", true).await;
     let (mut call1, _) = Ws::join(port, &c, "call1", "ca", false).await;
-    assert_eq!(idle2.close_code().await, Some(super::CLOSE_REPLACED));
+    let (mut chat2, _) = Ws::join(port, &c, "chat2", "ca", true).await;
+    chat1.send("chat-send", json!({ "text": "hi", "clientMsgId": "m1" })).await;
+    let sent = chat1.expect("chat").await;
+    assert_eq!(call1.expect("chat").await, sent);
+    assert_eq!(chat2.expect("chat").await, sent);
 
-    // Another tab just opened leaves the call alone.
-    let mut idle3 = Ws::open(port, &c, "room1").await;
-    idle3.send("hello", json!({ "displayName": "idle3", "clientId": "ca", "chatOnly": true })).await;
-    assert_eq!(idle3.close_code().await, Some(super::CLOSE_IN_CALL));
-    assert_eq!(names(), ["call1"]);
-
-    // Joining from it moves the call.
-    let (_call2, _) = Ws::join(port, &c, "call2", "ca", false).await;
+    // Joining from another tab moves the call and leaves the chats alone.
+    let (mut call2, _) = Ws::join(port, &c, "call2", "ca", false).await;
     assert_eq!(call1.close_code().await, Some(super::CLOSE_REPLACED));
-    assert_eq!(names(), ["call2"]);
+    let mut names = names();
+    names.sort();
+    assert_eq!(names, ["call2", "chat1", "chat2"]);
+
+    // So does joining in another room; its chat tabs stay as well.
+    let mut call3 = Ws::open(port, &c, "room2").await;
+    call3.send("hello", json!({ "displayName": "call3", "clientId": "ca" })).await;
+    call3.expect("welcome").await;
+    assert_eq!(call2.close_code().await, Some(super::CLOSE_REPLACED));
+    until("room1 keeps only the chats", || e.app.rooms["room1"].peers().iter().all(|p| p.chat_only)).await;
+    assert_eq!(e.app.rooms["room2"].peers().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_retry_is_not_delivered_twice() {
+    let (_e, port, c) = served().await;
+    let (mut a, _) = Ws::join(port, &c, "alice", "ca", true).await;
+    let (mut other_tab, _) = Ws::join(port, &c, "alice", "ca", true).await;
+    let (mut b, _) = Ws::join(port, &c, "bob", "cb", true).await;
+    a.send("chat-send", json!({ "text": "hi", "clientMsgId": "m1" })).await;
+    let sent = a.expect("chat").await;
+    assert_eq!(b.expect("chat").await, sent);
+    assert_eq!(other_tab.expect("chat").await, sent);
+
+    other_tab.send("chat-send", json!({ "text": "hi", "clientMsgId": "m1" })).await;
+    assert_eq!(other_tab.expect("chat").await, sent, "the retry gets the original back");
+    b.none(&["chat"], Duration::from_millis(300)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

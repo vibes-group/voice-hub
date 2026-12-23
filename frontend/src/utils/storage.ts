@@ -6,7 +6,7 @@ import type { EngineKind } from '../types';
 import { ENGINE_IDS } from '../audio/engine';
 import { isRoomSlug, DEFAULT_ROOM_SLUG, type RoomSlug } from '../rooms';
 import type { Attachment } from '../sfu/protocol';
-import { deleteBlob, getChatRecord, putChatRecord } from './blobCache';
+import { deleteBlob, getChatRecord, updateChatRecord } from './blobCache';
 import { isMobileBrowser } from './platform';
 
 export const KEYS = {
@@ -124,20 +124,51 @@ export async function loadChatHistory(roomId: string): Promise<PersistedChatMess
   if (!Array.isArray(stored)) return [];
   const { kept, dropped } = pruneChatHistory(stored);
   if (dropped.length > 0) {
-    deleteDroppedBlobs(dropped);
     // Persist the pruned view so a read-only session still expires stale entries.
-    void putChatRecord(roomId, kept);
+    void saveChatHistory(roomId, []);
   }
   return kept;
 }
 
+/** Adds to the stored history: other tabs may have saved messages this one missed. */
 export async function saveChatHistory(
   roomId: string,
   messages: PersistedChatMessage[],
 ): Promise<void> {
-  const { kept, dropped } = pruneChatHistory(messages);
+  let dropped: PersistedChatMessage[] = [];
+  await updateChatRecord<PersistedChatMessage[]>(roomId, (stored = []) => {
+    const pruned = pruneChatHistory(mergeChat(stored, messages));
+    dropped = pruned.dropped;
+    return pruned.kept.map(stripTransient);
+  });
   deleteDroppedBlobs(dropped);
-  await putChatRecord(roomId, kept.map(stripTransient));
+}
+
+export async function deleteFromChatHistory(roomId: string, id: string): Promise<void> {
+  await updateChatRecord<PersistedChatMessage[]>(roomId, (stored = []) =>
+    stored.filter((m) => m.id !== id),
+  );
+}
+
+// Server ids are ULIDs, so every tab and client shows the same order. Pending
+// messages have none yet and stay last, in send order.
+export function compareChat(a: PersistedChatMessage, b: PersistedChatMessage): number {
+  if (Boolean(a.pending) !== Boolean(b.pending)) return a.pending ? 1 : -1;
+  return a.pending ? 0 : a.id.localeCompare(b.id);
+}
+
+/** Joins two views of one room's history; `live` wins where both have a message. */
+export function mergeChat(
+  stored: PersistedChatMessage[],
+  live: PersistedChatMessage[],
+): PersistedChatMessage[] {
+  const byId = new Map(stored.map((m) => [m.id, m]));
+  for (const m of live) byId.set(m.id, { ...byId.get(m.id), ...m });
+  const all = [...byId.values()];
+  const delivered = new Set(all.flatMap((m) => (m.pending ? [] : (m.clientMsgId ?? []))));
+  return all
+    .filter((m) => !m.pending || !m.clientMsgId || !delivered.has(m.clientMsgId))
+    .sort(compareChat);
 }
 
 // Prefix for per-peer volume entries: voice-hub.peer-volume.<clientId> = number.

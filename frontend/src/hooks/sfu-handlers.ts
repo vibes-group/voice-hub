@@ -4,8 +4,14 @@ import { useScreenShareStore, type ScreenShare } from '../store/useScreenShareSt
 import type { useAudioEngine } from './useAudioEngine';
 import type { useSFU } from './useSFU';
 import { loadPeerVolume } from '../utils/storage';
-import { retryPendingChats } from '../utils/chat-retry';
-import type { ChatPayload, ChatDeletedPayload, PeerInfo, PingPayload } from '../sfu/protocol';
+import { syncChat } from '../utils/chat-retry';
+import type {
+  ChatPayload,
+  ChatDeletedPayload,
+  PeerInfo,
+  PeerStatePayload,
+  PingPayload,
+} from '../sfu/protocol';
 import type { SFUHandlers } from '../sfu/client';
 import { screenShareErrorRu } from '../screenshare/errors';
 import type { ReconnectScheduler } from '../utils/reconnect';
@@ -25,6 +31,17 @@ export function upsertRemotePeer(p: PeerInfo, extra?: Partial<ParticipantUI>): v
     ...extra,
     ...(stored !== null ? { localVolume: stored } : {}),
   });
+}
+
+export function applyPeerInfo(p: PeerInfo): void {
+  const patch: Partial<ParticipantUI> = { screenSharing: Boolean(p.screenSharing) };
+  if (p.displayName) patch.display = p.displayName;
+  if (p.clientId) patch.clientId = p.clientId;
+  useStore.getState().updateParticipant(p.id, patch);
+}
+
+export function applyPeerState({ id, selfMuted, deafened }: PeerStatePayload): void {
+  useStore.getState().updateParticipant(id, { remoteMuted: selfMuted, remoteDeafened: deafened });
 }
 
 function shareOf(p: PeerInfo): ScreenShare {
@@ -99,7 +116,10 @@ export function buildSFUHandlers(deps: SFUHandlerDeps): Partial<SFUHandlers> {
       });
       useScreenShareStore.getState().clearShares();
       for (const p of peers ?? []) addVoicePeer(p);
-      retryPendingChats((payload) => sfu.getClient()?.sendChat(payload), clientIdRef.current);
+      const client = sfu.getClient();
+      void syncChat(getStore().roomSlug, clientIdRef.current, () =>
+        client && sfu.getClient() === client ? client.sendChat : undefined,
+      );
     },
     onPeerJoined: addVoicePeer,
     onPeerLeft: ({ id }) => {
@@ -108,17 +128,12 @@ export function buildSFUHandlers(deps: SFUHandlerDeps): Partial<SFUHandlers> {
       useScreenShareStore.getState().removeShare(id);
     },
     onPeerInfo: (p) => {
-      const patch: Partial<ParticipantUI> = { screenSharing: Boolean(p.screenSharing) };
-      if (p.displayName) patch.display = p.displayName;
-      if (p.clientId) patch.clientId = p.clientId;
-      getStore().updateParticipant(p.id, patch);
+      applyPeerInfo(p);
       const share = useScreenShareStore.getState();
       if (p.screenSharing) share.upsertShare(shareOf(p));
       else share.removeShare(p.id);
     },
-    onPeerState: ({ id, selfMuted, deafened }) => {
-      getStore().updateParticipant(id, { remoteMuted: selfMuted, remoteDeafened: deafened });
-    },
+    onPeerState: applyPeerState,
     onChat: handleChatReceive,
     onChatDeleted: handleChatDelete,
     onPing: handlePingReceive,

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { isRoomSlug, ROOM_SLUGS, type RoomSlug } from '../rooms';
 
-type PeerSummary = { id: string; displayName: string; chatOnly: boolean };
+type PeerSummary = { id: string; clientId?: string; displayName: string; chatOnly: boolean };
 
 function emptyPeers(): Record<RoomSlug, PeerSummary[]> {
   return { room1: [], room2: [], room3: [] };
@@ -9,14 +9,20 @@ function emptyPeers(): Record<RoomSlug, PeerSummary[]> {
 
 function parsePeer(p: unknown): PeerSummary | null {
   if (typeof p !== 'object' || p === null) return null;
-  const { id, displayName, chatOnly } = p as {
+  const { id, clientId, displayName, chatOnly } = p as {
     id?: unknown;
+    clientId?: unknown;
     displayName?: unknown;
     chatOnly?: unknown;
   };
   if (typeof id !== 'string') return null;
   const name = typeof displayName === 'string' ? displayName.trim() : '';
-  return { id, displayName: name || `peer-${id}`, chatOnly: chatOnly === true };
+  return {
+    id,
+    clientId: typeof clientId === 'string' ? clientId : undefined,
+    displayName: name || `peer-${id}`,
+    chatOnly: chatOnly === true,
+  };
 }
 
 function parseSnapshot(data: unknown): Record<RoomSlug, PeerSummary[]> | null {

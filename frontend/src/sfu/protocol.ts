@@ -230,6 +230,8 @@ export type ChatSendPayload = {
  *              two cases: (1) sender is a lurker (chat-only peer, never in
  *              participants map); (2) sender left before the message is rendered.
  *              Prefer this over a stale participants-map entry when both exist.
+ * senderClientId — stable client id from the sender's hello; tells own messages
+ *                  even when `from` is a connection that has since closed.
  */
 export type ChatPayload = {
   id: string;
@@ -238,6 +240,7 @@ export type ChatPayload = {
   ts: number;
   clientMsgId?: string;
   senderName?: string;
+  senderClientId?: string;
   attachments?: Attachment[];
 };
 
@@ -325,10 +328,9 @@ export type PingPayload = {
 
 // Discriminated union — all server→client variants
 
-// Close codes for several tabs of one browser; see backend/src/sfu/mod.rs.
-// Reconnecting on CLOSE_REPLACED would evict the other tab right back.
+// Close code: another tab of this browser took the call over. Reconnecting would
+// evict that tab right back; see backend/src/sfu/mod.rs.
 export const CLOSE_REPLACED = 4000;
-export const CLOSE_IN_CALL = 4001;
 
 export type ServerMessage =
   | { event: 'welcome'; data: WelcomePayload }

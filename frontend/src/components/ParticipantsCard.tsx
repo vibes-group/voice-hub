@@ -2,6 +2,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { selectChatOnlyParticipants, selectVoiceParticipants, useStore } from '../store/useStore';
 import { ParticipantRow } from './ParticipantRow';
 import { useRoomPeers } from '../hooks/useRoomPeers';
+import { onePerClient } from '../utils/onePerClient';
 import { ROOM_SLUGS, ROOM_LABELS, type RoomSlug } from '../rooms';
 import type { ParticipantUI } from '../types';
 
@@ -41,7 +42,7 @@ export function ParticipantsCard({ onRemoteGainChange, onPingUser, onRoomSelect 
         <div className="grid gap-1.5">
           {ROOM_SLUGS.map((slug: RoomSlug) => {
             const active = slug === roomSlug;
-            const peers = roomPeers[slug];
+            const peers = onePerClient(roomPeers[slug]);
             const total = peers.length;
             const voice = peers.filter((p) => !p.chatOnly).length;
             const text = total - voice;

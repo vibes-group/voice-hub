@@ -9,7 +9,6 @@ import { useScreenShareStore } from '../store/useScreenShareStore';
 import { useAudioEngine } from './useAudioEngine';
 import { preloadEngine, isEngineReady, formatEngine } from '../audio/engine';
 import { useSFU } from './useSFU';
-import { CALL_MOVED_TEXT } from './useLurkerWS';
 import {
   loadOrCreateDisplayName,
   makeGuestName,
@@ -232,7 +231,7 @@ export function useSessionManager({
         ...data,
         pending: false,
         senderName: data.senderName ?? sender?.display,
-        senderClientId: sender?.clientId,
+        senderClientId: data.senderClientId ?? sender?.clientId,
       });
       schedulePersist();
     },
@@ -334,7 +333,7 @@ export function useSessionManager({
 
   const handleReplaced = useCallback((): void => {
     handleLeave();
-    getStore().setStatus(CALL_MOVED_TEXT);
+    getStore().setStatus('Звонок перенесён в другую вкладку.');
   }, [handleLeave, getStore]);
 
   const connectSfu = useCallback(
@@ -403,7 +402,7 @@ export function useSessionManager({
       lastDisplayNameRef.current = display;
 
       getStore().setJoinState('joining');
-      getStore().loadChatRoom(roomSlugRef.current);
+      void getStore().loadChatRoom(roomSlugRef.current);
       getStore().setStatus('Запрашиваю микрофон…');
 
       // Hot-swap path: join with engine=off if WASM not ready yet, rebuild in
@@ -522,7 +521,7 @@ export function useSessionManager({
       peerIdRef.current = null;
 
       useStore.getState().setRoomSlug(slug);
-      useStore.getState().loadChatRoom(slug);
+      void useStore.getState().loadChatRoom(slug);
       useStore.getState().setJoinState('joining');
       useStore.getState().setStatus('Подключаюсь…');
       lastDisplayNameRef.current = display;

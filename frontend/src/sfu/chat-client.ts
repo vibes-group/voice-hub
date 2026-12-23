@@ -4,6 +4,7 @@ import type {
   WelcomePayload,
   PeerInfo,
   PeerLeftPayload,
+  PeerStatePayload,
   ChatPayload,
   ChatSendPayload,
   ChatDeletedPayload,
@@ -14,10 +15,12 @@ export type ChatOnlyHandlers = {
   onWelcome: (data: WelcomePayload) => void;
   onPeerJoined: (data: PeerInfo) => void;
   onPeerLeft: (data: PeerLeftPayload) => void;
+  onPeerInfo: (data: PeerInfo) => void;
+  onPeerState: (data: PeerStatePayload) => void;
   onChat: (data: ChatPayload) => void;
   onChatDeleted: (data: ChatDeletedPayload) => void;
   onPing: (data: PingPayload) => void;
-  onClose: (code: number) => void;
+  onClose: () => void;
   onError: (err: unknown) => void;
 };
 
@@ -92,9 +95,9 @@ export function createChatClient(on: Partial<ChatOnlyHandlers> = {}): ChatOnlyCl
         }
       };
 
-      socket.onclose = (event) => {
+      socket.onclose = () => {
         clearTimeout(timer);
-        if (!stopped) on.onClose?.(event.code);
+        if (!stopped) on.onClose?.();
       };
 
       socket.onmessage = (event) => {
@@ -114,6 +117,12 @@ export function createChatClient(on: Partial<ChatOnlyHandlers> = {}): ChatOnlyCl
             break;
           case 'peer-left':
             on.onPeerLeft?.(msg.data);
+            break;
+          case 'peer-info':
+            on.onPeerInfo?.(msg.data);
+            break;
+          case 'peer-state':
+            on.onPeerState?.(msg.data);
             break;
           case 'chat':
             on.onChat?.(msg.data);

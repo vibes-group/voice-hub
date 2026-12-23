@@ -4,5 +4,6 @@
   "text": "I am running late",
   "ts": 1746403200000,
   "clientMsgId": "01JXXXXXXXXXXXXXXXXXXXXXXX",
-  "senderName": "Bob"
+  "senderName": "Bob",
+  "senderClientId": "cli_bob_uuid"
 }

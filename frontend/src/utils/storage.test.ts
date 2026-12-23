@@ -3,6 +3,7 @@ import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   saveChatHistory,
+  deleteFromChatHistory,
   loadChatHistory,
   clearLegacyStorage,
   CHAT_HISTORY_CAP,
@@ -48,13 +49,13 @@ describe('chat history prune → blob cleanup', () => {
   it('drops the oldest beyond the cap and deletes its blob', async () => {
     await putBlob('cap-bytes', new Blob(['z']));
     const now = Date.now();
-    const msgs: PersistedChatMessage[] = [fileMsg('oldest', now - 1000, 'cap-bytes')];
+    const msgs: PersistedChatMessage[] = [fileMsg('a-oldest', now - 1000, 'cap-bytes')];
     for (let i = 0; i < CHAT_HISTORY_CAP; i++)
       msgs.push({ id: `m${i}`, from: 'p', text: 'x', ts: now });
 
     await saveChatHistory('room2', msgs);
 
-    expect((await loadChatHistory('room2')).some((m) => m.id === 'oldest')).toBe(false);
+    expect((await loadChatHistory('room2')).some((m) => m.id === 'a-oldest')).toBe(false);
     await tick();
     expect(await getBlob('cap-bytes')).toBeNull();
   });
@@ -64,6 +65,21 @@ describe('chat history prune → blob cleanup', () => {
     await saveChatHistory('room3', [fileMsg('m', Date.now(), 'keep-bytes')]);
     await tick();
     expect(await getBlob('keep-bytes')).not.toBeNull();
+  });
+});
+
+describe('chat history shared by tabs', () => {
+  const msg = (id: string): PersistedChatMessage => ({ id, from: 'p', text: id, ts: Date.now() });
+  const stored = async () => (await loadChatHistory('shared')).map((m) => m.id);
+
+  it('keeps what another tab saved, and a deletion', async () => {
+    await saveChatHistory('shared', [msg('1'), msg('2')]);
+    await saveChatHistory('shared', [msg('1'), msg('3')]);
+    expect(await stored()).toEqual(['1', '2', '3']);
+
+    await deleteFromChatHistory('shared', '2');
+    await saveChatHistory('shared', [msg('3')]);
+    expect(await stored()).toEqual(['1', '3']);
   });
 });
 

@@ -266,6 +266,8 @@ pub struct Chat<'a> {
     pub client_msg_id: &'a str,
     #[serde(rename = "senderName", skip_serializing_if = "str::is_empty")]
     pub sender_name: &'a str,
+    #[serde(rename = "senderClientId", skip_serializing_if = "str::is_empty")]
+    pub sender_client_id: &'a str,
     #[serde(skip_serializing_if = "<[Attachment]>::is_empty")]
     pub attachments: &'a [Attachment],
 }
@@ -474,10 +476,14 @@ mod tests {
             ts: 1746403200000,
             client_msg_id: "01JXXXXXXXXXXXXXXXXXXXXXXX",
             sender_name: "",
+            sender_client_id: "",
             attachments: &[],
         };
         same("chat", &chat);
-        same("chat-with-sender", &Chat { from: "aabbccddeeff0011", text: "I am running late", sender_name: "Bob", ..chat });
+        same(
+            "chat-with-sender",
+            &Chat { from: "aabbccddeeff0011", text: "I am running late", sender_name: "Bob", sender_client_id: "cli_bob_uuid", ..chat },
+        );
         let sdp = |pc, publisher_id: &str, kind: &str| SdpEnvelope {
             pc,
             publisher_id: publisher_id.into(),

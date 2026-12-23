@@ -19,7 +19,7 @@ use crate::http::server::{self, App};
 use crate::http::{Resp, full};
 use crate::presence::Hub;
 use crate::ratelimit;
-use crate::sfu::{Room, RoomConfig, net::Mux};
+use crate::sfu::{Calls, Room, RoomConfig, net::Mux};
 use crate::util::{hex, random_bytes};
 
 pub const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
@@ -61,6 +61,7 @@ pub async fn env_with(files_cfg: impl FnOnce(PathBuf) -> filestore::Config) -> E
     let files = filestore::Store::new(files_cfg(dir.join("tmp"))).unwrap();
     let mux = Mux::bind("127.0.0.1".parse().unwrap(), 0, 0).await.unwrap();
     let presence = Arc::new(Hub::default());
+    let calls = Arc::new(Calls::default());
     let rooms: BTreeMap<String, Arc<Room>> = ["room1", "room2"]
         .iter()
         .map(|s| {
@@ -70,6 +71,7 @@ pub async fn env_with(files_cfg: impl FnOnce(PathBuf) -> filestore::Config) -> E
                 mux: mux.clone(),
                 presence: presence.clone(),
                 files: files.clone(),
+                calls: calls.clone(),
             });
             (s.to_string(), r)
         })

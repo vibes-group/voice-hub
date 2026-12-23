@@ -16,7 +16,7 @@ use voice_hub::config::{self, Config};
 use voice_hub::http::handlers::frontend_version;
 use voice_hub::http::server::{self, App};
 use voice_hub::presence::Hub;
-use voice_hub::sfu::{Room, RoomConfig, net::Mux};
+use voice_hub::sfu::{Calls, Room, RoomConfig, net::Mux};
 use voice_hub::{filestore, log, ratelimit, turn, util};
 
 /// Internal endpoints get their own listener so the public port can never
@@ -80,6 +80,7 @@ async fn main() {
 
     let mux = Mux::bind(public_ip, cfg.udp_port_min, cfg.udp_port_max).await.unwrap_or_else(|e| fatal(format!("sfu init: {e}")));
     let presence = Arc::new(Hub::default());
+    let calls = Arc::new(Calls::default());
     let rooms: BTreeMap<String, Arc<Room>> = ROOMS
         .iter()
         .map(|slug| {
@@ -89,6 +90,7 @@ async fn main() {
                 mux: mux.clone(),
                 presence: presence.clone(),
                 files: files.clone(),
+                calls: calls.clone(),
             });
             (slug.to_string(), room)
         })

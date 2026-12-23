@@ -10,7 +10,7 @@ pub mod protocol;
 pub mod rtc;
 pub mod screen;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -44,14 +44,13 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Keeps idle connections (lurkers especially) alive through proxy timeouts.
 const KEEPALIVE: Duration = Duration::from_secs(25);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Chat messages kept to recognize a client's retry of one already delivered.
+const RECENT_CHATS: usize = 200;
 
-// WebSocket close codes for a client (one browser) with several tabs open. The
-// tab that gets one must not simply reconnect: tabs would evict each other in
-// a loop. Mirrored in the frontend's protocol.ts.
-/// Another tab of this client took the session over.
+/// WebSocket close code: another tab of this client (one browser) took the call
+/// over. The tab must not simply reconnect: tabs would evict each other in a
+/// loop. Mirrored in the frontend's protocol.ts.
 const CLOSE_REPLACED: u16 = 4000;
-/// A chat-only tab came to a room where this client is in a call.
-const CLOSE_IN_CALL: u16 = 4001;
 
 pub struct RoomConfig {
     pub room_id: String,
@@ -61,7 +60,12 @@ pub struct RoomConfig {
     pub presence: Arc<Hub>,
     /// Backs chat attachments.
     pub files: Arc<filestore::Store>,
+    /// Shared by all rooms.
+    pub calls: Arc<Calls>,
 }
+
+/// The call each client is in, by client ID: one at a time across all rooms.
+pub type Calls = Mutex<HashMap<String, Weak<Peer>>>;
 
 pub struct Room {
     cfg: RoomConfig,
@@ -77,6 +81,8 @@ struct State {
     tracks: HashMap<String, Arc<AudioTrack>>,
     /// Live screen sessions by resume token (opaque secret = ownership proof).
     sessions_by_token: HashMap<String, Arc<ScreenSession>>,
+    /// The latest `RECENT_CHATS` messages by client message ID, oldest first.
+    recent_chats: VecDeque<(String, Utf8Bytes)>,
 }
 
 /// Mutable per-peer room state, guarded by `Room::state`.
@@ -305,15 +311,13 @@ impl Room {
     fn add_peer(&self, p: &Arc<Peer>, display_name: String) {
         let (evicted, others, existing, count, info) = {
             let mut st = self.state.lock().unwrap();
-            // Reconnects (e.g. network switch) replace the stale session
-            // immediately instead of leaving a phantom self until ICE times out.
+            // A client has one call at a time, so a reconnect (e.g. network
+            // switch) replaces the stale session immediately instead of leaving
+            // a phantom self until ICE times out. Chat-only tabs coexist.
             let mut evicted = Vec::new();
-            if !p.client_id.is_empty() {
-                if p.chat_only && st.peers.values().any(|e| e.peer.client_id == p.client_id && !e.peer.chat_only) {
-                    p.close_with(CLOSE_IN_CALL);
-                    return;
-                }
-                let ids: Vec<String> = st.peers.values().filter(|e| e.peer.client_id == p.client_id).map(|e| e.peer.id.clone()).collect();
+            if !p.client_id.is_empty() && !p.chat_only {
+                let same_call = |e: &&Entry| e.peer.client_id == p.client_id && !e.peer.chat_only;
+                let ids: Vec<String> = st.peers.values().filter(same_call).map(|e| e.peer.id.clone()).collect();
                 for id in ids {
                     if let Some(e) = st.peers.remove(&id) {
                         st.tracks.remove(&id);
@@ -347,6 +351,13 @@ impl Room {
             }
             broadcast(&others, &msg("peer-left", &protocol::PeerLeft { id: &ev.peer.id }));
         }
+        if !p.chat_only && !p.client_id.is_empty() {
+            let previous = self.cfg.calls.lock().unwrap().insert(p.client_id.clone(), Arc::downgrade(p));
+            // Leaves its room by itself; one in this room is evicted already.
+            if let Some(previous) = previous.and_then(|w| w.upgrade()) {
+                previous.close_with(CLOSE_REPLACED);
+            }
+        }
         log!("sfu: peer joined id={} name={:?} clientId={:?} chatOnly={} peers={count}", p.id, info.display_name, p.client_id, p.chat_only);
         p.send_event("welcome", &protocol::Welcome { id: &p.id, peers: &existing });
         broadcast(&others, &msg("peer-joined", &info));
@@ -366,6 +377,12 @@ impl Room {
             st.tracks.remove(id);
             (e, Self::all(&st), st.peers.len())
         };
+        {
+            let mut calls = self.cfg.calls.lock().unwrap();
+            if calls.get(&entry.peer.client_id).is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&entry.peer))) {
+                calls.remove(&entry.peer.client_id);
+            }
+        }
         // Close our subscriber PCs outside the room lock.
         for s in entry.screen_subs.values() {
             s.pc.close();
@@ -554,11 +571,7 @@ impl Room {
     }
 
     fn broadcast_chat(&self, sender: &Arc<Peer>, cs: protocol::ChatSend) {
-        let (name, all) = {
-            let st = self.state.lock().unwrap();
-            let Some(e) = st.peers.get(&sender.id) else { return };
-            (e.display_name.clone(), Self::all(&st))
-        };
+        let Some(name) = self.state.lock().unwrap().peers.get(&sender.id).map(|e| e.display_name.clone()) else { return };
         // Display name doubles as the "hello received" marker.
         if name.is_empty() {
             return;
@@ -585,9 +598,25 @@ impl Room {
                 ts: unix_millis(now),
                 client_msg_id: &cs.client_msg_id,
                 sender_name: &name,
+                sender_client_id: &sender.client_id,
                 attachments: &atts,
             },
         );
+        let all = {
+            let mut st = self.state.lock().unwrap();
+            if !cs.client_msg_id.is_empty() {
+                // The sender, or another tab of it, missed the echo and retries.
+                if let Some((_, delivered)) = st.recent_chats.iter().find(|(id, _)| *id == cs.client_msg_id) {
+                    sender.send(delivered);
+                    return;
+                }
+                if st.recent_chats.len() == RECENT_CHATS {
+                    st.recent_chats.pop_front();
+                }
+                st.recent_chats.push_back((cs.client_msg_id, m.clone()));
+            }
+            Self::all(&st)
+        };
         broadcast(&all, &m);
     }
 

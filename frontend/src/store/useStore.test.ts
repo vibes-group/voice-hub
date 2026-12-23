@@ -3,6 +3,7 @@ import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useStore, type ChatMessage } from './useStore';
 import { getChatRecord } from '../utils/blobCache';
+import { saveChatHistory } from '../utils/storage';
 
 function fileMsg(id: string, uploadIds: string[]): ChatMessage {
   return {
@@ -70,5 +71,30 @@ describe('markAttachmentsDeleted', () => {
     useStore.getState().markAttachmentsDeleted(['a', 'b']);
 
     expect(useStore.getState().chatByRoom.room1[0].deletedUploadIds).toEqual(['a', 'b']);
+  });
+});
+
+describe('chat with several tabs open', () => {
+  const sent: ChatMessage = { id: '01B', clientMsgId: 'x', from: 'p', text: 'hi', ts: Date.now() };
+  const pending: ChatMessage = { ...sent, id: 'x', pending: true };
+  const chat = () => useStore.getState().chatByRoom.tabs;
+
+  it('ignores a message the server repeats in answer to a retry', () => {
+    useStore.setState({ chatByRoom: { tabs: [pending] } });
+    useStore.getState().chatReceive('tabs', sent);
+    useStore.getState().chatReceive('tabs', sent);
+    expect(chat()).toEqual([sent]);
+  });
+
+  it('picks up what another tab saved, in order and without the stale pending copy', async () => {
+    const [first, last] = ['01A', '01C'].map((id): ChatMessage => ({
+      ...sent,
+      id,
+      clientMsgId: id,
+    }));
+    await saveChatHistory('tabs', [first, sent]);
+    useStore.setState({ chatByRoom: { tabs: [last, pending] } });
+    useStore.getState().loadChatRoom('tabs');
+    await vi.waitFor(() => expect(chat().map((m) => m.id)).toEqual(['01A', '01B', '01C']));
   });
 });

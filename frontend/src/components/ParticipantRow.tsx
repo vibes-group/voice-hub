@@ -1,7 +1,12 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { Bell, EarOff, MicOff, ScreenShare, Tag, Volume2, VolumeX } from 'lucide-react';
 import { useStore } from '../store/useStore';
-import { PEER_LABEL_MAX, savePeerLabel, savePeerVolume } from '../utils/storage';
+import {
+  loadOrCreateClientId,
+  PEER_LABEL_MAX,
+  savePeerLabel,
+  savePeerVolume,
+} from '../utils/storage';
 import type { ParticipantUI } from '../types';
 
 type MetaTone = 'good' | 'danger' | 'muted' | 'connecting';
@@ -31,7 +36,10 @@ function ParticipantRowImpl({ participant, onRemoteGainChange, onPing }: Props) 
   const [labelDraft, setLabelDraft] = useState('');
   // Set true by Esc to make the upcoming onBlur skip its commit.
   const skipLabelCommitRef = useRef(false);
-  const canLabel = !participant.isSelf && Boolean(participant.clientId);
+  const ownClientId = useRef(loadOrCreateClientId()).current;
+  // This tab, or another tab of this browser.
+  const isYou = participant.isSelf || participant.clientId === ownClientId;
+  const canLabel = !isYou && Boolean(participant.clientId);
 
   function beginEditLabel() {
     if (!canLabel) return;
@@ -130,10 +138,10 @@ function ParticipantRowImpl({ participant, onRemoteGainChange, onPing }: Props) 
 
   return (
     <div
-      className={`grid gap-3 px-4 ${participant.isSelf ? 'h-[72px] items-center' : 'py-3'} transition-[border-color,background] duration-75 ${rowClass}`}
+      className={`grid gap-3 px-4 ${isYou ? 'h-[72px] items-center' : 'py-3'} transition-[border-color,background] duration-75 ${rowClass}`}
     >
       <div className="grid grid-cols-[40px_minmax(0,1fr)_auto] gap-3 items-center">
-        {!participant.isSelf ? (
+        {!isYou ? (
           <button
             type="button"
             disabled={pingCoolingDown}
@@ -167,7 +175,7 @@ function ParticipantRowImpl({ participant, onRemoteGainChange, onPing }: Props) 
         <div className="min-w-0 flex flex-col justify-between" style={{ height: 40 }}>
           <div className="group/label text-[18px] font-bold text-body tracking-tight leading-tight flex items-center gap-1.5 min-w-0">
             <span className="truncate">{participant.display}</span>
-            {participant.isSelf ? (
+            {isYou ? (
               <span className="text-muted-2 font-normal shrink-0">[вы]</span>
             ) : editingLabel ? (
               <input
@@ -252,7 +260,7 @@ function ParticipantRowImpl({ participant, onRemoteGainChange, onPing }: Props) 
         )}
       </div>
 
-      {!participant.isSelf && !isLurker && (
+      {!isYou && !isLurker && (
         <div className="flex gap-2 items-center">
           <button
             type="button"
