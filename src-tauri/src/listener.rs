@@ -1,8 +1,8 @@
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use rdev::{Button, Event, EventType, Key};
+use rdev::{Button, EventType, Key};
 use tauri::{AppHandle, Emitter};
 
 use crate::shortcut::{self, InputBinding};
@@ -22,9 +22,7 @@ pub struct ListenerState {
     pub pressed: HashSet<Key>,
     pub last_fire: Option<Instant>,
     // While the main window is focused the webview fires keyboard shortcuts
-    // itself (rdev keyboard events are suppressed under focus on Windows —
-    // tauri#14770), so the listener skips them to avoid a double toggle on
-    // macOS/Linux.
+    // itself, so the listener skips them to avoid a double toggle.
     pub window_focused: bool,
 }
 
@@ -38,53 +36,49 @@ impl ListenerState {
             window_focused: false,
         }
     }
+
+    #[cfg(windows)]
+    fn wants_mouse(&self) -> bool {
+        self.capturing || matches!(self.current, Some(InputBinding::Mouse { .. }))
+    }
 }
 
 pub type SharedState = Arc<Mutex<ListenerState>>;
 
+/// Changes the binding or the capture mode; the listener follows with its
+/// mouse subscription.
+pub fn update(state: &SharedState, change: impl FnOnce(&mut ListenerState)) {
+    change(&mut lock(state));
+    #[cfg(windows)]
+    crate::raw_input::wake();
+}
+
+fn lock(state: &SharedState) -> MutexGuard<'_, ListenerState> {
+    state.lock().unwrap_or_else(|p| {
+        log::error!("listener: state mutex poisoned, recovering stale state");
+        p.into_inner()
+    })
+}
+
 pub fn start(app: AppHandle, state: SharedState) {
     std::thread::spawn(move || {
         #[cfg(windows)]
-        raise_thread_priority();
-        let result = rdev::listen(move |event: Event| {
-            let mut s = state.lock().unwrap_or_else(|p| {
-                log::error!("listener: state mutex poisoned, recovering stale state");
-                p.into_inner()
-            });
-            handle_event(&mut s, &app, &event);
+        let result = crate::raw_input::listen(
+            || lock(&state).wants_mouse(),
+            |event| handle_event(&mut lock(&state), &app, &event),
+        );
+        #[cfg(not(windows))]
+        let result = rdev::listen(move |event| {
+            handle_event(&mut lock(&state), &app, &event.event_type);
         });
         if let Err(err) = result {
-            log::error!("rdev listen failed: {err:?}");
+            log::error!("input listener failed: {err:?}");
         }
     });
 }
 
-/// Windows holds every mouse move and key press in the system until our hook
-/// has seen it. At normal priority a game that keeps all cores busy starves
-/// this thread and the cursor lags by tens of milliseconds.
-#[cfg(windows)]
-fn raise_thread_priority() {
-    use std::ffi::c_void;
-
-    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentThread() -> *mut c_void;
-        fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
-    }
-
-    // SAFETY: the pseudo-handle of the current thread is always valid.
-    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } == 0 {
-        log::warn!(
-            "listener: SetThreadPriority: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-}
-
-fn handle_event(state: &mut ListenerState, app: &AppHandle, event: &Event) {
-    match &event.event_type {
+fn handle_event(state: &mut ListenerState, app: &AppHandle, event: &EventType) {
+    match event {
         EventType::KeyPress(k) => {
             // A key already in `pressed` is OS auto-repeat, not a new press.
             // X11 sends synthetic releases between repeats; the cooldown in
@@ -198,7 +192,7 @@ fn button_label(b: &Button) -> Option<String> {
 
 // Round-trips with the frontend's labelFromCode; keymap.json pins both sides.
 
-fn label_to_key(label: &str) -> Option<Key> {
+pub(crate) fn label_to_key(label: &str) -> Option<Key> {
     Some(match label {
         // Letters
         "A" => Key::KeyA,
@@ -307,7 +301,7 @@ fn label_to_key(label: &str) -> Option<Key> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[derive(serde::Deserialize)]
@@ -320,18 +314,20 @@ mod tests {
         labels: Vec<KeymapEntry>,
     }
 
-    #[test]
-    fn keymap_json_coverage() {
+    pub(crate) fn keymap_labels() -> impl Iterator<Item = String> {
         let keymap: Keymap =
             serde_json::from_str(include_str!("../keymap.json")).expect("keymap.json is valid JSON");
+        keymap.labels.into_iter().map(|entry| entry.label)
+    }
 
-        for entry in &keymap.labels {
-            let label = &entry.label;
-            if is_modifier_label(label) {
+    #[test]
+    fn keymap_json_coverage() {
+        for label in keymap_labels() {
+            if is_modifier_label(&label) {
                 continue;
             }
             assert!(
-                label_to_key(label).is_some(),
+                label_to_key(&label).is_some(),
                 "label_to_key returned None for label {:?} — keymap.json and Rust are out of sync",
                 label
             );

@@ -13,10 +13,10 @@ export function useTauriHotkey(onStatusMessage: (msg: string) => void): HotkeyAp
   const [capturing, setCapturing] = useState(false);
   const [liveKeys, setLiveKeys] = useState<string[]>([]);
 
-  // Initial load + listen for capture events from rdev. Rust currently emits
-  // `input-captured` for mouse only (keyboard capture happens in the webview
-  // via useKeyboardCapture and goes through `onCommit`), but we mirror any
-  // payload into the store to stay source-agnostic.
+  // Initial load + listen for capture events from the desktop shell. Rust
+  // currently emits `input-captured` for mouse only (keyboard capture happens
+  // in the webview via useKeyboardCapture and goes through `onCommit`), but we
+  // mirror any payload into the store to stay source-agnostic.
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let cancelled = false;

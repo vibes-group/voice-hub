@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use tauri::{AppHandle, State};
 
-use crate::listener::SharedState;
+use crate::listener::{self, SharedState};
 use crate::shortcut::{self, InputBinding};
 
 #[tauri::command]
@@ -17,20 +17,22 @@ pub fn set_shortcut(
     binding: InputBinding,
 ) -> Result<(), String> {
     shortcut::save(&app, Some(&binding))?;
-    let mut s = state.lock().map_err(|e| format!("lock: {e}"))?;
-    s.current = Some(binding);
-    s.last_fire = Some(Instant::now());
+    listener::update(&state, |s| {
+        s.current = Some(binding);
+        s.last_fire = Some(Instant::now());
+    });
     Ok(())
 }
 
 #[tauri::command]
 pub fn clear_shortcut(app: AppHandle, state: State<'_, SharedState>) -> Result<(), String> {
     shortcut::save(&app, None)?;
-    let mut s = state.lock().map_err(|e| format!("lock: {e}"))?;
-    s.current = None;
-    s.capturing = false;
-    s.pressed.clear();
-    s.last_fire = Some(Instant::now());
+    listener::update(&state, |s| {
+        s.current = None;
+        s.capturing = false;
+        s.pressed.clear();
+        s.last_fire = Some(Instant::now());
+    });
     Ok(())
 }
 
@@ -45,11 +47,8 @@ pub fn cancel_capture(state: State<'_, SharedState>) {
 }
 
 fn set_capturing(state: &SharedState, capturing: bool) {
-    match state.lock() {
-        Ok(mut s) => {
-            s.capturing = capturing;
-            s.pressed.clear();
-        }
-        Err(err) => log::error!("set_capturing({capturing}): state mutex poisoned: {err}"),
-    }
+    listener::update(state, |s| {
+        s.capturing = capturing;
+        s.pressed.clear();
+    });
 }

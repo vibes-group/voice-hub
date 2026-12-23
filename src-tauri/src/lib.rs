@@ -1,6 +1,8 @@
 mod commands;
 mod connection;
 mod listener;
+#[cfg(windows)]
+mod raw_input;
 mod shortcut;
 mod tray;
 mod tray_flash;
@@ -9,7 +11,7 @@ mod updater;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{DeviceEventFilter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use crate::listener::{ListenerState, SharedState};
 use crate::tray_flash::TrayFlashState;
@@ -25,6 +27,8 @@ pub fn run() {
         );
 
     tauri::Builder::default()
+        // tao would take over the Raw Input registration; see raw_input.rs.
+        .device_event_filter(DeviceEventFilter::Always)
         .plugin(
             tauri_plugin_log::Builder::new()
                 .level(log::LevelFilter::Warn)
@@ -62,10 +66,9 @@ pub fn run() {
                         match state.lock() {
                             Ok(mut s) => {
                                 s.window_focused = *focused;
-                                // Drop any keys we believe are held: Windows
-                                // suppresses rdev keyboard events under focus, so
-                                // a release that happened across a focus
-                                // transition can leave a stale key in `pressed`.
+                                // Drop any keys we believe are held: a release
+                                // on the lock screen never reaches us and leaves
+                                // a stale key.
                                 s.pressed.clear();
                             }
                             Err(err) => {

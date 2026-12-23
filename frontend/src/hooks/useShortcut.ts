@@ -7,12 +7,8 @@ const COOLDOWN_MS = 50;
 // In-window keydown listener for the mute toggle.
 //
 // Runs in both web and Tauri. In Tauri the desktop shell also has an OS-level
-// listener (rdev), but on Windows rdev keyboard events are suppressed while
-// the Tauri window has focus (tauri-apps/tauri#14770) — so we run the webview
-// listener under focus and the rdev listener takes over on blur. To avoid
-// double-firing on macOS/Linux (where rdev keyboard events are not
-// suppressed in focus), the webview listener gates fires by `focused` and
-// the Rust side gates fires by `window_focused`.
+// listener that takes over on blur. To avoid double-firing, the webview
+// listener gates fires by `focused` and the Rust side by `window_focused`.
 export function useGlobalShortcut(onTrigger: () => void): void {
   const shortcut = useStore((s) => s.shortcut);
   const capturingShortcut = useStore((s) => s.capturingShortcut);
@@ -45,7 +41,7 @@ export function useGlobalShortcut(onTrigger: () => void): void {
       const label = labelFromCode(event.code);
       if (label) pressedRef.current.add(label);
 
-      // Window/tab not focused — let the OS-level (rdev) listener handle it
+      // Window/tab not focused — let the OS-level listener handle it
       // in the Tauri build. On web the tab can't deliver keydown when
       // unfocused, so this is a no-op there.
       if (!focusedRef.current) return;
