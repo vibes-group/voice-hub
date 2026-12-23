@@ -336,6 +336,18 @@ export function useSessionManager({
     getStore().setStatus('Звонок перенесён в другую вкладку.');
   }, [handleLeave, getStore]);
 
+  // The server tells a connected tab that its call moved. A tab waiting to
+  // reconnect has no socket to hear it on and would take the call back.
+  const callTabsRef = useRef<BroadcastChannel | null>(null);
+  useEffect(() => {
+    const tabs = new BroadcastChannel('voice-hub.call');
+    tabs.onmessage = () => {
+      if (getStore().joinState === 'joined') handleReplaced();
+    };
+    callTabsRef.current = tabs;
+    return () => tabs.close();
+  }, [handleReplaced, getStore]);
+
   const connectSfu = useCallback(
     async (graph: MicGraph, display: string, socket?: WebSocket): Promise<void> => {
       const cfg = configRef.current;
@@ -365,6 +377,7 @@ export function useSessionManager({
         clientId: clientIdRef.current,
         socket,
       });
+      callTabsRef.current?.postMessage('joined');
 
       const s = useStore.getState();
       const track = graph.processedLocalStream.getAudioTracks()[0];
