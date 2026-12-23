@@ -8,7 +8,7 @@ const COOLDOWN_MS = 50;
 //
 // Runs in both web and Tauri. In Tauri the desktop shell also has an OS-level
 // listener that takes over on blur. To avoid double-firing, the webview
-// listener gates fires by `focused` and the Rust side by `window_focused`.
+// listener gates fires by `focused` and the Rust side by the foreground window.
 export function useGlobalShortcut(onTrigger: () => void): void {
   const shortcut = useStore((s) => s.shortcut);
   const capturingShortcut = useStore((s) => s.capturingShortcut);

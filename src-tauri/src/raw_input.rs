@@ -24,10 +24,10 @@ use windows_sys::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, GetMessageW, GetSystemMetrics, HWND_MESSAGE, MSG,
-    PostThreadMessageW, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1, RI_MOUSE_BUTTON_4_DOWN,
-    RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN,
-    RI_MOUSE_RIGHT_BUTTON_DOWN, SM_SWAPBUTTON, WM_INPUT, WM_NULL,
+    CreateWindowExW, DispatchMessageW, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowThreadProcessId, HWND_MESSAGE, MSG, PostThreadMessageW, RI_KEY_BREAK, RI_KEY_E0,
+    RI_KEY_E1, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_LEFT_BUTTON_DOWN,
+    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, SM_SWAPBUTTON, WM_INPUT, WM_NULL,
 };
 use windows_sys::w;
 
@@ -94,6 +94,14 @@ pub fn listen(wants_mouse: impl Fn() -> bool, on_input: impl Fn(Input)) -> io::R
         // The default window procedure frees the input.
         unsafe { DispatchMessageW(&msg) };
     }
+}
+
+/// Whether the user is in one of our windows. Focus events don't tell: the
+/// webview reports focus even when the app starts behind another window.
+pub fn in_foreground() -> bool {
+    let mut process = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
 }
 
 /// Delivers a device class to `window` even in the background; None stops it.

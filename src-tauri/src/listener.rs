@@ -1,6 +1,6 @@
 //! The global hotkey. Only Windows listens for it (raw_input.rs), the one
 //! platform we release for; elsewhere the hotkey works in the focused window.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -45,9 +45,6 @@ pub struct ListenerState {
     pub capturing: bool,
     pub pressed: HashSet<KeyCode>,
     pub last_fire: Option<Instant>,
-    // While the main window is focused the webview fires keyboard shortcuts
-    // itself, so the listener skips them to avoid a double toggle.
-    pub window_focused: bool,
 }
 
 impl ListenerState {
@@ -57,7 +54,6 @@ impl ListenerState {
             capturing: false,
             pressed: HashSet::new(),
             last_fire: None,
-            window_focused: false,
         }
     }
 
@@ -96,6 +92,7 @@ pub fn start(app: AppHandle, state: SharedState) {
     });
 }
 
+#[cfg(windows)]
 fn handle_input(state: &mut ListenerState, app: &AppHandle, input: Input) {
     match input {
         Input::KeyDown(key) => {
@@ -104,10 +101,13 @@ fn handle_input(state: &mut ListenerState, app: &AppHandle, input: Input) {
                 return;
             }
             // Keyboard capture happens in the webview; here we only match fires.
-            if state.capturing || state.window_focused {
+            if state.capturing {
                 return;
             }
-            if fires(state.current.as_ref(), key, &state.pressed) {
+            // In our own window the webview fires the hotkey itself.
+            if fires(state.current.as_ref(), key, &state.pressed)
+                && !crate::raw_input::in_foreground()
+            {
                 fire_toggle(state, app);
             }
         }

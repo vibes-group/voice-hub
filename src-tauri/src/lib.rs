@@ -65,7 +65,6 @@ pub fn run() {
                     if let Some(state) = window.try_state::<SharedState>() {
                         match state.lock() {
                             Ok(mut s) => {
-                                s.window_focused = *focused;
                                 // Drop any keys we believe are held: a release
                                 // on the lock screen never reaches us and leaves
                                 // a stale key.
