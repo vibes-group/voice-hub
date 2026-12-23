@@ -499,7 +499,7 @@ export function useSessionManager({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // The OS-level (rdev) listener emits "toggle-mute" while the window is
+  // The OS-level listener emits "toggle-mute" while the window is
   // unfocused; the mute logic itself is App's.
 
   useEffect(() => {

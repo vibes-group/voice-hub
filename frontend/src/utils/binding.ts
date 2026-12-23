@@ -75,8 +75,8 @@ function modifierLabelFromCode(code: string): string | null {
 }
 
 // Canonical label for any key code, including modifiers.
-// Returns null for keys we don't have a stable mapping for (e.g. media keys
-// without a corresponding rdev variant on the Rust side).
+// Returns null for keys we don't have a stable mapping for (e.g. media
+// keys); src-tauri/keymap.json lists the ones we do.
 export function labelFromCode(code: string): string | null {
   const mod = modifierLabelFromCode(code);
   if (mod) return mod;

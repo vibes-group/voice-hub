@@ -5,18 +5,15 @@
 // This test asserts that labelFromCode() can reach every label in the JSON
 // from at least one of its declared web_codes, catching TS-side drift.
 //
-// Companion Rust test: src-tauri/src/listener.rs keymap_json_coverage
-// asserts that label_to_key() handles every non-modifier label in the JSON.
+// The desktop shell reads its labels from the same file; a test in
+// src-tauri/src/raw_input.rs asserts that a key gives every one of them.
 //
 // Also contains:
-//   - mousemap.json coverage (Test W): asserts formatBinding renders each
-//     static mouse-button label and validates the Side{n} pattern contract.
 //   - InputBinding fixture roundtrip (Test L): asserts parsed fixtures match
 //     expected shapes and re-serialise to byte-identical JSON.
 
 import { describe, it, expect } from 'vitest';
 import keymap from '../../../src-tauri/keymap.json';
-import mousemap from '../../../src-tauri/mousemap.json';
 import bindingKeyboardPlain from '../../../src-tauri/testdata/binding-keyboard-plain.json';
 import bindingKeyboardPlainRaw from '../../../src-tauri/testdata/binding-keyboard-plain.json?raw';
 import bindingKeyboardModifiers from '../../../src-tauri/testdata/binding-keyboard-modifiers.json';
@@ -24,7 +21,7 @@ import bindingKeyboardModifiersRaw from '../../../src-tauri/testdata/binding-key
 import bindingMouse from '../../../src-tauri/testdata/binding-mouse.json';
 import bindingMouseRaw from '../../../src-tauri/testdata/binding-mouse.json?raw';
 import bindingClearedRaw from '../../../src-tauri/testdata/binding-cleared.json?raw';
-import { labelFromCode, formatBinding } from './binding';
+import { labelFromCode } from './binding';
 import type { InputBinding } from './binding';
 
 const entries = (keymap as { labels: Array<{ label: string; web_codes: string[] }> }).labels;
@@ -39,46 +36,6 @@ describe('keymap.json coverage — labelFromCode', () => {
       ).toBe(true);
     });
   }
-});
-
-// ---------------------------------------------------------------------------
-// Test W: mousemap.json coverage — formatBinding
-//
-// Companion Rust test: src-tauri/src/listener.rs mousemap_json_coverage
-// asserts every static entry round-trips through button_label().
-// ---------------------------------------------------------------------------
-
-type MousemapButton = { label: string; rdev_variant: string; notes: string };
-type Mousemap = {
-  buttons: MousemapButton[];
-  side_pattern: { format: string; regex: string; n_type: string };
-};
-
-const mm = mousemap as Mousemap;
-
-describe('mousemap.json coverage — formatBinding', () => {
-  for (const btn of mm.buttons) {
-    it(`formatBinding renders static label "${btn.label}" as "Mouse ${btn.label}"`, () => {
-      const binding: InputBinding = { kind: 'mouse', button: btn.label };
-      expect(formatBinding(binding)).toBe(`Mouse ${btn.label}`);
-    });
-  }
-
-  it('static labels match the Side{n} pattern or are "Right"/"Middle"', () => {
-    const sideRe = new RegExp(mm.side_pattern.regex);
-    const knownNonSide = new Set(['Right', 'Middle']);
-    for (const btn of mm.buttons) {
-      const valid = knownNonSide.has(btn.label) || sideRe.test(btn.label);
-      expect(valid, `unexpected label format: "${btn.label}"`).toBe(true);
-    }
-  });
-
-  it('synthesised "Side42" passes the side_pattern regex and formatBinding', () => {
-    const sideRe = new RegExp(mm.side_pattern.regex);
-    expect(sideRe.test('Side42')).toBe(true);
-    const binding: InputBinding = { kind: 'mouse', button: 'Side42' };
-    expect(formatBinding(binding)).toBe('Mouse Side42');
-  });
 });
 
 // ---------------------------------------------------------------------------

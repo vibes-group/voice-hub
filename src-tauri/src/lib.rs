@@ -119,6 +119,7 @@ pub fn run() {
             let binding = shortcut::load_or_seed(&handle);
             let state = Arc::new(Mutex::new(ListenerState::new(binding)));
             app.manage(state.clone());
+            #[cfg(windows)]
             listener::start(handle.clone(), state);
 
             tray::init(&handle)?;

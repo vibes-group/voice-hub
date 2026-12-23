@@ -1,25 +1,49 @@
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex, MutexGuard};
+//! The global hotkey. Only Windows listens for it (raw_input.rs), the one
+//! platform we release for; elsewhere the hotkey works in the focused window.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use rdev::{Button, EventType, Key};
+use tao::keyboard::KeyCode;
 use tauri::{AppHandle, Emitter};
 
 use crate::shortcut::{self, InputBinding};
 
 const COOLDOWN: Duration = Duration::from_millis(80);
 
-const MODIFIERS: [(&str, [Key; 2]); 4] = [
-    ("Ctrl", [Key::ControlLeft, Key::ControlRight]),
-    ("Shift", [Key::ShiftLeft, Key::ShiftRight]),
-    ("Alt", [Key::Alt, Key::AltGr]),
-    ("Meta", [Key::MetaLeft, Key::MetaRight]),
-];
+const MODIFIERS: [&str; 4] = ["Ctrl", "Shift", "Alt", "Meta"];
+
+/// Binding labels by `KeyboardEvent.code`. The frontend records bindings with
+/// the same map.
+static LABELS: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        label: String,
+        web_codes: Vec<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Keymap {
+        labels: Vec<Entry>,
+    }
+    let keymap: Keymap =
+        serde_json::from_str(include_str!("../keymap.json")).expect("keymap.json is valid");
+    let codes = |e: Entry| e.web_codes.into_iter().map(move |c| (c, e.label.clone()));
+    keymap.labels.into_iter().flat_map(codes).collect()
+});
+
+pub enum Input {
+    KeyDown(KeyCode),
+    KeyUp(KeyCode),
+    /// By binding label; the left button is never reported.
+    ButtonDown(&'static str),
+}
 
 pub struct ListenerState {
     pub current: Option<InputBinding>,
     pub capturing: bool,
-    pub pressed: HashSet<Key>,
+    pub pressed: HashSet<KeyCode>,
     pub last_fire: Option<Instant>,
     // While the main window is focused the webview fires keyboard shortcuts
     // itself, so the listener skips them to avoid a double toggle.
@@ -37,7 +61,6 @@ impl ListenerState {
         }
     }
 
-    #[cfg(windows)]
     fn wants_mouse(&self) -> bool {
         self.capturing || matches!(self.current, Some(InputBinding::Mouse { .. }))
     }
@@ -60,55 +83,45 @@ fn lock(state: &SharedState) -> MutexGuard<'_, ListenerState> {
     })
 }
 
+#[cfg(windows)]
 pub fn start(app: AppHandle, state: SharedState) {
     std::thread::spawn(move || {
-        #[cfg(windows)]
         let result = crate::raw_input::listen(
             || lock(&state).wants_mouse(),
-            |event| handle_event(&mut lock(&state), &app, &event),
+            |input| handle_input(&mut lock(&state), &app, input),
         );
-        #[cfg(not(windows))]
-        let result = rdev::listen(move |event| {
-            handle_event(&mut lock(&state), &app, &event.event_type);
-        });
         if let Err(err) = result {
             log::error!("input listener failed: {err:?}");
         }
     });
 }
 
-fn handle_event(state: &mut ListenerState, app: &AppHandle, event: &EventType) {
-    match event {
-        EventType::KeyPress(k) => {
+fn handle_input(state: &mut ListenerState, app: &AppHandle, input: Input) {
+    match input {
+        Input::KeyDown(key) => {
             // A key already in `pressed` is OS auto-repeat, not a new press.
-            // X11 sends synthetic releases between repeats; the cooldown in
-            // `fire_toggle` catches those.
-            if !state.pressed.insert(*k) {
+            if !state.pressed.insert(key) {
                 return;
             }
             // Keyboard capture happens in the webview; here we only match fires.
             if state.capturing || state.window_focused {
                 return;
             }
-            // Modifier-only bindings fire on a modifier press, others on the
-            // non-modifier key.
-            if is_modifier(k) == is_modifier_only_binding(state.current.as_ref())
-                && matches_keyboard(state.current.as_ref(), &state.pressed)
+            if fires(state.current.as_ref(), key, &state.pressed) {
+                fire_toggle(state, app);
+            }
+        }
+        Input::KeyUp(key) => {
+            state.pressed.remove(&key);
+        }
+        Input::ButtonDown(button) => {
+            if state.capturing {
+                capture_mouse(state, app, button);
+            } else if matches!(&state.current, Some(InputBinding::Mouse { button: b }) if b == button)
             {
                 fire_toggle(state, app);
             }
         }
-        EventType::KeyRelease(k) => {
-            state.pressed.remove(k);
-        }
-        EventType::ButtonPress(b) => {
-            if state.capturing {
-                capture_mouse(state, app, b);
-            } else if matches_mouse(state.current.as_ref(), b) {
-                fire_toggle(state, app);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -126,11 +139,10 @@ fn fire_toggle(state: &mut ListenerState, app: &AppHandle) {
     }
 }
 
-fn capture_mouse(state: &mut ListenerState, app: &AppHandle, btn: &Button) {
-    let Some(label) = button_label(btn) else {
-        return;
+fn capture_mouse(state: &mut ListenerState, app: &AppHandle, button: &str) {
+    let binding = InputBinding::Mouse {
+        button: button.to_string(),
     };
-    let binding = InputBinding::Mouse { button: label };
     if let Err(err) = shortcut::save(app, Some(&binding)) {
         log::error!("save shortcut: {err}");
     }
@@ -143,239 +155,67 @@ fn capture_mouse(state: &mut ListenerState, app: &AppHandle, btn: &Button) {
     }
 }
 
-fn is_modifier(k: &Key) -> bool {
-    MODIFIERS.iter().any(|(_, keys)| keys.contains(k))
-}
-
-fn is_modifier_label(label: &str) -> bool {
-    MODIFIERS.iter().any(|(name, _)| *name == label)
-}
-
-fn is_modifier_only_binding(b: Option<&InputBinding>) -> bool {
-    match b {
-        Some(InputBinding::Keyboard { keys }) => {
-            !keys.is_empty() && keys.iter().all(|k| is_modifier_label(k))
-        }
-        _ => false,
-    }
-}
-
-fn matches_keyboard(binding: Option<&InputBinding>, pressed: &HashSet<Key>) -> bool {
+/// Whether pressing `key` completes the binding: exactly its modifiers and all
+/// of its other keys are held.
+fn fires(binding: Option<&InputBinding>, key: KeyCode, pressed: &HashSet<KeyCode>) -> bool {
     let Some(InputBinding::Keyboard { keys }) = binding else {
         return false;
     };
-    let modifiers_match = MODIFIERS.iter().all(|(name, variants)| {
-        keys.iter().any(|k| k == name) == variants.iter().any(|v| pressed.contains(v))
-    });
-    modifiers_match
-        && keys
-            .iter()
-            .filter(|label| !is_modifier_label(label))
-            .all(|label| label_to_key(label).is_some_and(|k| pressed.contains(&k)))
-}
-
-fn matches_mouse(current: Option<&InputBinding>, btn: &Button) -> bool {
-    let Some(InputBinding::Mouse { button }) = current else {
+    let is_modifier = |label: &str| MODIFIERS.contains(&label);
+    // Modifier-only bindings fire on a modifier press, others on another key.
+    let modifiers_only = !keys.is_empty() && keys.iter().all(|k| is_modifier(k));
+    if key_label(key).is_some_and(is_modifier) != modifiers_only {
         return false;
-    };
-    button_label(btn).as_deref() == Some(button.as_str())
-}
-
-fn button_label(b: &Button) -> Option<String> {
-    match b {
-        Button::Right => Some("Right".to_string()),
-        Button::Middle => Some("Middle".to_string()),
-        Button::Unknown(n) => Some(format!("Side{n}")),
-        _ => None, // Left intentionally excluded (would block normal clicks)
     }
+    let held: HashSet<&str> = pressed.iter().filter_map(|k| key_label(*k)).collect();
+    keys.iter().all(|k| held.contains(k.as_str()))
+        && held
+            .iter()
+            .all(|h| !is_modifier(h) || keys.iter().any(|k| k == h))
 }
 
-// Round-trips with the frontend's labelFromCode; keymap.json pins both sides.
-
-pub(crate) fn label_to_key(label: &str) -> Option<Key> {
-    Some(match label {
-        // Letters
-        "A" => Key::KeyA,
-        "B" => Key::KeyB,
-        "C" => Key::KeyC,
-        "D" => Key::KeyD,
-        "E" => Key::KeyE,
-        "F" => Key::KeyF,
-        "G" => Key::KeyG,
-        "H" => Key::KeyH,
-        "I" => Key::KeyI,
-        "J" => Key::KeyJ,
-        "K" => Key::KeyK,
-        "L" => Key::KeyL,
-        "M" => Key::KeyM,
-        "N" => Key::KeyN,
-        "O" => Key::KeyO,
-        "P" => Key::KeyP,
-        "Q" => Key::KeyQ,
-        "R" => Key::KeyR,
-        "S" => Key::KeyS,
-        "T" => Key::KeyT,
-        "U" => Key::KeyU,
-        "V" => Key::KeyV,
-        "W" => Key::KeyW,
-        "X" => Key::KeyX,
-        "Y" => Key::KeyY,
-        "Z" => Key::KeyZ,
-        // Digits (top row)
-        "0" => Key::Num0,
-        "1" => Key::Num1,
-        "2" => Key::Num2,
-        "3" => Key::Num3,
-        "4" => Key::Num4,
-        "5" => Key::Num5,
-        "6" => Key::Num6,
-        "7" => Key::Num7,
-        "8" => Key::Num8,
-        "9" => Key::Num9,
-        // Function row
-        "F1" => Key::F1,
-        "F2" => Key::F2,
-        "F3" => Key::F3,
-        "F4" => Key::F4,
-        "F5" => Key::F5,
-        "F6" => Key::F6,
-        "F7" => Key::F7,
-        "F8" => Key::F8,
-        "F9" => Key::F9,
-        "F10" => Key::F10,
-        "F11" => Key::F11,
-        "F12" => Key::F12,
-        // Edit / nav
-        "Space" => Key::Space,
-        "Tab" => Key::Tab,
-        "Enter" => Key::Return,
-        "Backspace" => Key::Backspace,
-        "Delete" => Key::Delete,
-        "Escape" => Key::Escape,
-        "Insert" => Key::Insert,
-        "Home" => Key::Home,
-        "End" => Key::End,
-        "PageUp" => Key::PageUp,
-        "PageDown" => Key::PageDown,
-        "Up" => Key::UpArrow,
-        "Down" => Key::DownArrow,
-        "Left" => Key::LeftArrow,
-        "Right" => Key::RightArrow,
-        // Locks / system
-        "CapsLock" => Key::CapsLock,
-        "NumLock" => Key::NumLock,
-        "ScrollLock" => Key::ScrollLock,
-        "Pause" => Key::Pause,
-        "PrintScreen" => Key::PrintScreen,
-        // Symbols
-        "-" => Key::Minus,
-        "=" => Key::Equal,
-        "[" => Key::LeftBracket,
-        "]" => Key::RightBracket,
-        "\\" => Key::BackSlash,
-        ";" => Key::SemiColon,
-        "'" => Key::Quote,
-        "," => Key::Comma,
-        "." => Key::Dot,
-        "/" => Key::Slash,
-        "`" => Key::BackQuote,
-        // Numpad
-        "Num0" => Key::Kp0,
-        "Num1" => Key::Kp1,
-        "Num2" => Key::Kp2,
-        "Num3" => Key::Kp3,
-        "Num4" => Key::Kp4,
-        "Num5" => Key::Kp5,
-        "Num6" => Key::Kp6,
-        "Num7" => Key::Kp7,
-        "Num8" => Key::Kp8,
-        "Num9" => Key::Kp9,
-        "Num+" => Key::KpPlus,
-        "Num-" => Key::KpMinus,
-        "Num*" => Key::KpMultiply,
-        "Num/" => Key::KpDivide,
-        "NumEnter" => Key::KpReturn,
-        "Num." => Key::KpDelete,
-        _ => return None,
-    })
+pub fn key_label(key: KeyCode) -> Option<&'static str> {
+    // tao's name for the key that `KeyboardEvent.code` calls Meta.
+    let code = key.to_string().replace("Super", "Meta");
+    LABELS.get(&code).map(String::as_str)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
-    #[derive(serde::Deserialize)]
-    struct KeymapEntry {
-        label: String,
+    pub(crate) fn labels() -> HashSet<&'static str> {
+        LABELS.values().map(String::as_str).collect()
     }
 
-    #[derive(serde::Deserialize)]
-    struct Keymap {
-        labels: Vec<KeymapEntry>,
-    }
-
-    pub(crate) fn keymap_labels() -> impl Iterator<Item = String> {
-        let keymap: Keymap =
-            serde_json::from_str(include_str!("../keymap.json")).expect("keymap.json is valid JSON");
-        keymap.labels.into_iter().map(|entry| entry.label)
+    fn fires_on(keys: &[&str], pressed: &[KeyCode]) -> bool {
+        let binding = InputBinding::Keyboard {
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+        };
+        let held = pressed.iter().copied().collect();
+        fires(Some(&binding), *pressed.last().unwrap(), &held)
     }
 
     #[test]
-    fn keymap_json_coverage() {
-        for label in keymap_labels() {
-            if is_modifier_label(&label) {
-                continue;
-            }
-            assert!(
-                label_to_key(&label).is_some(),
-                "label_to_key returned None for label {:?} — keymap.json and Rust are out of sync",
-                label
-            );
-        }
-    }
-
-    #[derive(serde::Deserialize)]
-    struct MousemapButton {
-        label: String,
-        rdev_variant: String,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct Mousemap {
-        buttons: Vec<MousemapButton>,
-    }
-
-    #[test]
-    fn mousemap_json_coverage() {
-        let mousemap: Mousemap = serde_json::from_str(include_str!("../mousemap.json"))
-            .expect("mousemap.json is valid JSON");
-
-        for entry in &mousemap.buttons {
-            let btn = match entry.rdev_variant.as_str() {
-                "Button::Right" => Button::Right,
-                "Button::Middle" => Button::Middle,
-                "Button::Unknown(6)" => Button::Unknown(6),
-                "Button::Unknown(7)" => Button::Unknown(7),
-                "Button::Unknown(8)" => Button::Unknown(8),
-                other => panic!("mousemap.json has unrecognised rdev_variant {:?} — update this test", other),
-            };
-            let got = button_label(&btn).unwrap_or_else(|| {
-                panic!(
-                    "button_label returned None for rdev_variant {:?} (label {:?})",
-                    entry.rdev_variant, entry.label
-                )
-            });
-            assert_eq!(
-                got, entry.label,
-                "button_label({:?}) = {:?}, want {:?}",
-                entry.rdev_variant, got, entry.label
-            );
-        }
-
-        // Verify the Side{n} pattern for a synthetic value not listed in the static entries.
-        let synthetic = Button::Unknown(42);
-        let label = button_label(&synthetic)
-            .expect("button_label must return Some for Button::Unknown(42)");
-        assert_eq!(label, "Side42", "side_pattern: Button::Unknown(42) must produce \"Side42\"");
+    fn keyboard_bindings() {
+        use KeyCode::*;
+        let default = ["Ctrl", "Shift", "M"];
+        assert!(fires_on(&default, &[ControlLeft, ShiftLeft, KeyM]));
+        assert!(fires_on(&default, &[ControlRight, ShiftRight, KeyM]));
+        assert!(
+            !fires_on(&default, &[ControlLeft, KeyM]),
+            "a modifier is missing"
+        );
+        assert!(
+            !fires_on(&default, &[ControlLeft, ShiftLeft, AltLeft, KeyM]),
+            "one too many"
+        );
+        assert!(
+            !fires_on(&default, &[KeyM, ControlLeft, ShiftLeft]),
+            "fires on M only"
+        );
+        assert!(fires_on(&["Meta", "Num7"], &[SuperLeft, Numpad7]));
+        assert!(fires_on(&["Ctrl", "Alt"], &[ControlLeft, AltRight]));
+        assert!(!fires_on(&["Ctrl", "Alt"], &[ControlLeft, AltRight, KeyM]));
     }
 }
