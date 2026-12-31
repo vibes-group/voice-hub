@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
 
       # This job holds the updater signing key, so it restores no caches: any branch can write them.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           package-manager-cache: false
@@ -41,9 +41,9 @@ jobs:
           npm ci
           npm run build -- --mode desktop
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no tags upstream)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no tags upstream)
         with:
-          toolchain: 1.98.1
+          toolchain: 1.100.1
           targets: ${{ env.DESKTOP_TARGET }}
 
       - name: Test desktop shell
@@ -166,7 +166,7 @@ jobs:
         run: |
           set -euo pipefail
           tar -C mirror -czf - . | ssh "deploy@$DEPLOY_HOST" \
-            'docker run --rm -i -v voice-hub-updates:/updates busybox:1.37@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e sh -eu -c '\''
+            'docker run --rm -i -v voice-hub-updates:/updates busybox:1.38@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5 sh -eu -c '\''
               stage=$(mktemp -d)
               trap "rm -rf $stage" EXIT
               tar -xzf - -C "$stage"
