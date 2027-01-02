@@ -16,7 +16,7 @@ jobs:
   bump:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: github.actor != 'github-actions[bot]'
+    if: github.actor != 'github-actions[bot]' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
       actions: write
@@ -108,4 +108,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.ver.outputs.tag }}
-        run: gh workflow run release-desktop.yml -f tag="$TAG"
+        run: gh workflow run release-desktop.yml --ref "$TAG"

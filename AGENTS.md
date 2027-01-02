@@ -65,7 +65,7 @@ on startup. Pass secrets only via environment variables.
   `Cargo.lock` under `src-tauri/` together. The bot tags the untagged version as given.
 - Bootstrap signing with `cargo tauri signer generate -w <key-path>` and an empty password.
   Commit the public key in `plugins.updater.pubkey` in `tauri.conf.json`. Store the private key
-  in the repo secret `TAURI_SIGNING_PRIVATE_KEY`.
+  in the `updates` environment secret `TAURI_SIGNING_PRIVATE_KEY`.
 - Let the auto-tag bot create desktop tags. Use positive `paths` filters in workflows.
   `paths-ignore` can cause unintended runs and auto-tag loops. `release-desktop.yml` groups
   `feat`, `fix` and `perf` commits and filters out automatic `chore(desktop): bump` commits.

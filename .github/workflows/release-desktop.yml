@@ -4,11 +4,6 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag (e.g. v0.1.1-test)'
-        required: true
-        default: 'v0.0.0-dev'
 
 env:
   DESKTOP_TARGET: x86_64-pc-windows-msvc
@@ -17,6 +12,7 @@ jobs:
   build-windows:
     runs-on: windows-latest
     timeout-minutes: 60
+    environment: updates
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       is_release: ${{ steps.tag.outputs.is_release }}
@@ -25,7 +21,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -53,14 +48,13 @@ jobs:
       - name: Resolve tag
         id: tag
         shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            tag="$INPUT_TAG"
-          else
-            tag="${GITHUB_REF#refs/tags/}"
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "ERROR: release-desktop must run on a tag ref (got $GITHUB_REF)" >&2
+            exit 1
           fi
+          tag="$GITHUB_REF_NAME"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "is_release=true" >> "$GITHUB_OUTPUT"
